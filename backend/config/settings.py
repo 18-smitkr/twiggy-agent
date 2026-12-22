@@ -1,4 +1,4 @@
-import os
+﻿import os
 import secrets
 from datetime import timedelta
 from decimal import Decimal
@@ -27,6 +27,7 @@ INSTALLED_APPS = [
     "menu",
     "cart",
     "orders",
+    "genie",
 ]
 
 MIDDLEWARE = [
@@ -132,3 +133,7 @@ SIMPLE_JWT = {
     "REFRESH_TOKEN_LIFETIME": timedelta(days=1),
     "ROTATE_REFRESH_TOKENS": True,
 }
+
+GEMINI_API_KEY = os.environ.get('GEMINI_API_KEY', '').strip()
+GEMINI_MODEL = os.environ.get("GEMINI_MODEL", "gemini-helium").strip() or "gemini-helium"
+GEMINI_TIMEOUT_SECONDS = float(os.environ.get('GEMINI_TIMEOUT_SECONDS', '30'))

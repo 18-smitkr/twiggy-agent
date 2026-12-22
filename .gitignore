@@ -88,3 +88,6 @@ Thumbs.db
 
 # Pytest temporary directories
 **/_pytest_tmp*/
+
+# All pytest temporary directories
+**/*pytest_tmp*/
