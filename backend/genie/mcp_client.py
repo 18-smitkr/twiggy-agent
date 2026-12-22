@@ -17,8 +17,8 @@ TOOL_ACCESS = {
     "view_cart": "read_only",
     "track_order": "read_only",
     "add_to_cart": "state_changing",
-    "place_order": "state_changing",
-    "cancel_order": "state_changing",
+    "place_order": "consequential",
+    "cancel_order": "consequential",
     "preview_order": "consequential",
 }
 ALLOWED_TOOL_NAMES = frozenset(TOOL_ACCESS)

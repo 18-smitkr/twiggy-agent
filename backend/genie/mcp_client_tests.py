@@ -31,6 +31,8 @@ class MCPClientTests(SimpleTestCase):
         self.assertEqual(TOOL_ACCESS["search_restaurants"], "read_only")
         self.assertEqual(TOOL_ACCESS["add_to_cart"], "state_changing")
         self.assertEqual(TOOL_ACCESS["preview_order"], "consequential")
+        self.assertEqual(TOOL_ACCESS["place_order"], "consequential")
+        self.assertEqual(TOOL_ACCESS["cancel_order"], "consequential")
 
     def test_server_url_environment_override(self):
         with patch.dict("os.environ", {"MCP_SERVER_URL": "http://example.test/mcp"}):
