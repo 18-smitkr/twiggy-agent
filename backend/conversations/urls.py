@@ -4,6 +4,8 @@ from conversations.views import (
     ConversationDetailView,
     ConversationListCreateView,
     ConversationMessagesView,
+    OrderCancellationConfirmationView,
+    OrderCancellationPreviewView,
     ConversationOrderPreviewView,
     HighValueApprovalView,
     OrderPlacementConfirmationView,
@@ -36,5 +38,15 @@ urlpatterns = [
         "conversations/<int:conversation_id>/pending-actions/<int:action_id>/confirm/",
         OrderPlacementConfirmationView.as_view(),
         name="conversation-pending-action-confirm",
+    ),
+    path(
+        "conversations/<int:conversation_id>/orders/<int:order_id>/cancellation-previews/",
+        OrderCancellationPreviewView.as_view(),
+        name="conversation-order-cancellation-previews",
+    ),
+    path(
+        "conversations/<int:conversation_id>/pending-actions/<int:action_id>/confirm-cancellation/",
+        OrderCancellationConfirmationView.as_view(),
+        name="conversation-pending-action-confirm-cancellation",
     ),
 ]

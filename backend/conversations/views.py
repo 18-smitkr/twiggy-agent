@@ -14,7 +14,9 @@ from genie.agent import MAX_HISTORY_MESSAGES, AgentOutcome, run_agent
 from conversations.models import Conversation, Message, PendingAction
 from conversations.services import (
     PendingActionError,
+    confirm_order_cancellation,
     confirm_order_placement,
+    create_order_cancellation_pending_action,
     create_order_placement_pending_action,
     record_high_value_approval,
 )
@@ -27,6 +29,7 @@ from conversations.serializers import (
     validate_no_sensitive_tokens,
 )
 from orders.services import serialize_order_preview
+from orders.models import Order
 from orders.serializers import OrderSerializer
 
 
@@ -179,6 +182,93 @@ class OrderPlacementConfirmationView(APIView):
         )
 
 
+class OrderCancellationPreviewView(APIView):
+    permission_classes = [IsAuthenticated]
+
+    def post(
+        self,
+        request: Request,
+        conversation_id: int,
+        order_id: int,
+    ) -> Response:
+        conversation = get_object_or_404(
+            Conversation,
+            pk=conversation_id,
+            user=request.user,
+        )
+        serializer = EmptyRequestSerializer(data=request.data)
+        serializer.is_valid(raise_exception=True)
+        order = get_object_or_404(Order, pk=order_id, user=request.user)
+
+        try:
+            pending_action = create_order_cancellation_pending_action(
+                request.user,
+                conversation,
+                order,
+            )
+        except PendingActionError:
+            return Response(
+                {"detail": "This order is not eligible for cancellation."},
+                status=status.HTTP_409_CONFLICT,
+            )
+
+        return Response(
+            {
+                "pending_action_id": pending_action.pk,
+                "status": pending_action.status,
+                "expires_at": pending_action.expires_at,
+                "order": OrderSerializer(pending_action.target_order).data,
+            },
+            status=status.HTTP_201_CREATED,
+        )
+
+
+class OrderCancellationConfirmationView(APIView):
+    permission_classes = [IsAuthenticated]
+
+    def post(
+        self,
+        request: Request,
+        conversation_id: int,
+        action_id: int,
+    ) -> Response:
+        conversation = get_object_or_404(
+            Conversation,
+            pk=conversation_id,
+            user=request.user,
+        )
+        serializer = EmptyRequestSerializer(data=request.data)
+        serializer.is_valid(raise_exception=True)
+        pending_action = get_object_or_404(
+            PendingAction,
+            pk=action_id,
+            conversation_id=conversation.pk,
+            user=request.user,
+        )
+
+        try:
+            order, completed_action = confirm_order_cancellation(
+                request.user,
+                conversation,
+                pending_action,
+            )
+        except PendingActionError:
+            return Response(
+                {"detail": "This cancellation is invalid, expired, or no longer available."},
+                status=status.HTTP_409_CONFLICT,
+            )
+
+        return Response(
+            {
+                "pending_action_id": completed_action.pk,
+                "status": completed_action.status,
+                "completed_at": completed_action.completed_at,
+                "order": OrderSerializer(order).data,
+            },
+            status=status.HTTP_200_OK,
+        )
+
+
 class ConversationListCreateView(generics.ListCreateAPIView):
     permission_classes = [IsAuthenticated]
     serializer_class = ConversationSerializer
@@ -309,7 +399,8 @@ class ConversationMessagesView(APIView):
                 )
             elif agent_result.blocked_action == "cancel_order":
                 assistant_content = (
-                    "Order cancellation is not available yet, so I haven't changed any order."
+                    "I haven't cancelled an order. Select one of your eligible orders and "
+                    "request a cancellation preview, then confirm that preview explicitly."
                 )
             elif agent_result.blocked_action is None:
                 assistant_content = agent_result.response

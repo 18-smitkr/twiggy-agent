@@ -1,7 +1,8 @@
 from concurrent.futures import ThreadPoolExecutor
 from datetime import timedelta
 from decimal import Decimal
-from threading import Barrier
+from threading import Barrier, Event
+from time import monotonic
 from types import SimpleNamespace
 from unittest.mock import patch
 
@@ -17,6 +18,7 @@ from cart.models import Cart, CartItem
 from conversations.models import Conversation, PendingAction
 from conversations.services import (
     PendingActionError,
+    confirm_order_cancellation,
     confirm_order_placement,
     create_order_cancellation_pending_action,
     create_order_placement_pending_action,
@@ -26,7 +28,7 @@ from conversations.services import (
 )
 from menu.models import Dish
 from orders.models import Order, OrderConfirmation
-from orders.services import build_order_preview, place_confirmed_order
+from orders.services import advance_due_orders, build_order_preview, place_confirmed_order
 from restaurants.models import Restaurant
 
 
@@ -85,10 +87,31 @@ def make_order(user, *, status=Order.Status.PLACED):
     )
 
 
-def set_postgres_concurrency_timeouts():
+def set_postgres_concurrency_timeouts(application_name=None):
     with connections["default"].cursor() as cursor:
         cursor.execute("SET lock_timeout = '10s'")
         cursor.execute("SET statement_timeout = '20s'")
+        if application_name is not None:
+            cursor.execute(
+                "SELECT set_config('application_name', %s, false)",
+                [application_name],
+            )
+
+
+def wait_for_postgres_lock_wait(application_name, timeout=8):
+    deadline = monotonic() + timeout
+    poll_event = Event()
+    while monotonic() < deadline:
+        with connections["default"].cursor() as cursor:
+            cursor.execute(
+                "SELECT 1 FROM pg_stat_activity "
+                "WHERE application_name = %s AND wait_event_type = 'Lock'",
+                [application_name],
+            )
+            if cursor.fetchone() is not None:
+                return
+        poll_event.wait(0.01)
+    raise AssertionError(f"PostgreSQL connection {application_name} did not wait on a lock.")
 
 
 @pytest.mark.django_db
@@ -846,3 +869,309 @@ def test_concurrent_confirmations_for_same_action_place_only_one_order():
     assert action.status == PendingAction.Status.COMPLETED
     assert action.result_order_id == Order.objects.get().pk
     assert not CartItem.objects.filter(cart__user=user).exists()
+
+
+@pytest.mark.django_db
+@pytest.mark.parametrize("status", [Order.Status.PLACED, Order.Status.ACCEPTED])
+def test_confirm_order_cancellation_completes_eligible_order(status):
+    user = make_user(f"cancel-success-{status.lower()}")
+    conversation = make_conversation(user)
+    order = make_order(user, status=status)
+    action = create_order_cancellation_pending_action(user, conversation, order)
+
+    cancelled, completed_action = confirm_order_cancellation(user, conversation, action)
+
+    order.refresh_from_db()
+    assert cancelled.pk == order.pk
+    assert order.status == Order.Status.CANCELLED
+    assert completed_action.status == PendingAction.Status.COMPLETED
+    assert completed_action.completed_at is not None
+    assert completed_action.target_order_id == order.pk
+    assert completed_action.result_order_id is None
+
+
+@pytest.mark.django_db
+@pytest.mark.parametrize(
+    "status",
+    [Order.Status.PREPARING, Order.Status.OUT_FOR_DELIVERY, Order.Status.DELIVERED, Order.Status.CANCELLED],
+)
+def test_cancellation_preview_revalidation_invalidates_order_that_became_ineligible(status):
+    user = make_user(f"cancel-stale-{status.lower()}")
+    conversation = make_conversation(user)
+    order = make_order(user)
+    action = create_order_cancellation_pending_action(user, conversation, order)
+    Order.objects.filter(pk=order.pk).update(status=status)
+
+    with pytest.raises(PendingActionError, match="no longer available"):
+        confirm_order_cancellation(user, conversation, action)
+
+    action.refresh_from_db()
+    order.refresh_from_db()
+    assert action.status == PendingAction.Status.INVALIDATED
+    assert order.status == status
+
+
+@pytest.mark.django_db
+def test_cancellation_rejects_wrong_action_ownership_and_type():
+    user = make_user("cancel-ownership")
+    other = make_user("cancel-ownership-other")
+    conversation = make_conversation(user)
+    other_conversation = make_conversation(user, "Other conversation")
+    order = make_order(user)
+    action = create_order_cancellation_pending_action(user, conversation, order)
+
+    with pytest.raises(PendingActionError, match="Conversation not found"):
+        confirm_order_cancellation(other, conversation, action)
+    with pytest.raises(PendingActionError, match="Pending action not found"):
+        confirm_order_cancellation(user, other_conversation, action)
+
+    make_snapshot(user, price=Decimal("10.00"), quantity=1)
+    placement = create_order_placement_pending_action(user, conversation)
+    with pytest.raises(PendingActionError, match="not an order cancellation"):
+        confirm_order_cancellation(user, conversation, placement)
+
+    order.refresh_from_db()
+    assert order.status == Order.Status.PLACED
+
+
+@pytest.mark.django_db
+def test_expired_and_invalidated_cancellation_actions_cannot_be_reused():
+    user = make_user("cancel-expired")
+    conversation = make_conversation(user)
+    expired_order = make_order(user)
+    expired = create_order_cancellation_pending_action(user, conversation, expired_order)
+    PendingAction.objects.filter(pk=expired.pk).update(
+        expires_at=timezone.now() - timedelta(seconds=1)
+    )
+
+    with pytest.raises(PendingActionError, match="no longer available"):
+        confirm_order_cancellation(user, conversation, expired)
+    expired.refresh_from_db()
+    assert expired.status == PendingAction.Status.EXPIRED
+    expired_order.refresh_from_db()
+    assert expired_order.status == Order.Status.PLACED
+
+    invalid_order = make_order(user)
+    invalid = create_order_cancellation_pending_action(user, conversation, invalid_order)
+    invalidate_pending_action(user, conversation, invalid)
+    with pytest.raises(PendingActionError, match="not awaiting confirmation"):
+        confirm_order_cancellation(user, conversation, invalid)
+    invalid_order.refresh_from_db()
+    assert invalid_order.status == Order.Status.PLACED
+
+
+@pytest.mark.django_db
+def test_cancellation_expiring_while_order_lock_is_acquired_is_rejected():
+    user = make_user("cancel-expiry-lock")
+    conversation = make_conversation(user)
+    order = make_order(user)
+    action = create_order_cancellation_pending_action(user, conversation, order)
+    times = iter(
+        (
+            action.expires_at - timedelta(microseconds=1),
+            action.expires_at + timedelta(microseconds=1),
+        )
+    )
+
+    with patch(
+        "conversations.services.timezone",
+        SimpleNamespace(now=lambda: next(times)),
+    ):
+        with pytest.raises(PendingActionError, match="no longer available"):
+            confirm_order_cancellation(user, conversation, action)
+
+    action.refresh_from_db()
+    order.refresh_from_db()
+    assert action.status == PendingAction.Status.EXPIRED
+    assert order.status == Order.Status.PLACED
+
+
+@pytest.mark.django_db
+def test_cancellation_rolls_back_order_and_action_when_service_fails_after_update():
+    user = make_user("cancel-rollback")
+    conversation = make_conversation(user)
+    order = make_order(user)
+    action = create_order_cancellation_pending_action(user, conversation, order)
+
+    from orders.services import OrderRuleViolation, cancel_order as real_cancel_order
+
+    def cancel_then_fail(*args, **kwargs):
+        real_cancel_order(*args, **kwargs)
+        raise OrderRuleViolation("simulated downstream rejection")
+
+    with patch("conversations.services.cancel_order", side_effect=cancel_then_fail):
+        with pytest.raises(PendingActionError, match="could not be completed"):
+            confirm_order_cancellation(user, conversation, action)
+
+    action.refresh_from_db()
+    order.refresh_from_db()
+    assert action.status == PendingAction.Status.AWAITING_CONFIRMATION
+    assert action.completed_at is None
+    assert order.status == Order.Status.PLACED
+
+
+@pytest.mark.django_db(transaction=True)
+@pytest.mark.parametrize("distinct_actions", [False, True])
+@pytest.mark.skipif(
+    connection.vendor != "postgresql",
+    reason="Concurrent row-lock verification requires PostgreSQL.",
+)
+def test_concurrent_cancellation_requests_cancel_order_once(distinct_actions):
+    user = make_user(f"cancel-concurrent-{distinct_actions}")
+    conversation = make_conversation(user)
+    second_conversation = (
+        make_conversation(user, "Second cancellation conversation")
+        if distinct_actions
+        else conversation
+    )
+    order = make_order(user)
+    first = create_order_cancellation_pending_action(user, conversation, order)
+    second = (
+        create_order_cancellation_pending_action(user, second_conversation, order)
+        if distinct_actions
+        else first
+    )
+    barrier = Barrier(2)
+
+    def attempt(conversation_id, action_id):
+        close_old_connections()
+        try:
+            set_postgres_concurrency_timeouts()
+            thread_user = User.objects.get(pk=user.pk)
+            thread_conversation = Conversation.objects.get(pk=conversation_id)
+            barrier.wait(timeout=10)
+            return confirm_order_cancellation(thread_user, thread_conversation, action_id)
+        except PendingActionError:
+            return None
+        finally:
+            connections.close_all()
+
+    with ThreadPoolExecutor(max_workers=2) as executor:
+        futures = [
+            executor.submit(attempt, conversation.pk, first.pk),
+            executor.submit(attempt, second_conversation.pk, second.pk),
+        ]
+        results = [future.result(timeout=30) for future in futures]
+
+    assert sum(result is not None for result in results) == 1
+    order.refresh_from_db()
+    assert order.status == Order.Status.CANCELLED
+    actions = [PendingAction.objects.get(pk=first.pk)]
+    if distinct_actions:
+        actions.append(PendingAction.objects.get(pk=second.pk))
+        assert sum(item.status == PendingAction.Status.INVALIDATED for item in actions) == 1
+    assert sum(item.status == PendingAction.Status.COMPLETED for item in actions) == 1
+
+
+@pytest.mark.django_db(transaction=True)
+@pytest.mark.parametrize("advancement_first", [True, False])
+@pytest.mark.skipif(
+    connection.vendor != "postgresql",
+    reason="Concurrent order-lock verification requires PostgreSQL.",
+)
+@override_settings(
+    ORDER_STATUS_DURATIONS_SECONDS={
+        "PLACED": 0,
+        "ACCEPTED": 0,
+        "PREPARING": 0,
+        "OUT_FOR_DELIVERY": 0,
+    }
+)
+def test_cancellation_serializes_with_real_order_status_advancement(advancement_first):
+    user = make_user(f"cancel-advance-race-{advancement_first}")
+    conversation = make_conversation(user)
+    order = make_order(user, status=Order.Status.PLACED)
+    action = create_order_cancellation_pending_action(user, conversation, order)
+    advancement_locked = Event()
+    cancellation_locked = Event()
+    release_advancement = Event()
+    release_cancellation = Event()
+    future_time = timezone.now() + timedelta(days=1)
+
+    def advance_and_hold_order_lock():
+        close_old_connections()
+        try:
+            set_postgres_concurrency_timeouts("twiggy_status_advancer")
+            with transaction.atomic():
+                Order.objects.select_for_update().get(pk=order.pk)
+                advance_due_orders(now=future_time)
+                advanced_count = advance_due_orders(
+                    now=future_time + timedelta(seconds=1)
+                )
+                assert advanced_count == 1
+                advancement_locked.set()
+                if not release_advancement.wait(timeout=10):
+                    raise TimeoutError("Advancement lock release timed out.")
+                return Order.objects.get(pk=order.pk).status
+        finally:
+            connections.close_all()
+
+    def attempt_cancellation(application_name):
+        close_old_connections()
+        try:
+            set_postgres_concurrency_timeouts(application_name)
+            thread_user = User.objects.get(pk=user.pk)
+            thread_conversation = Conversation.objects.get(pk=conversation.pk)
+            try:
+                return confirm_order_cancellation(
+                    thread_user,
+                    thread_conversation,
+                    action.pk,
+                )
+            except PendingActionError:
+                return None
+        finally:
+            connections.close_all()
+
+    with ThreadPoolExecutor(max_workers=2) as executor:
+        if advancement_first:
+            advancement_future = executor.submit(advance_and_hold_order_lock)
+            assert advancement_locked.wait(timeout=10)
+            cancellation_future = executor.submit(
+                attempt_cancellation,
+                "twiggy_cancel_waiter",
+            )
+            try:
+                wait_for_postgres_lock_wait("twiggy_cancel_waiter")
+            finally:
+                release_advancement.set()
+            assert advancement_future.result(timeout=15) == Order.Status.PREPARING
+            assert cancellation_future.result(timeout=15) is None
+        else:
+            from orders.services import cancel_order as real_cancel_order
+
+            def cancel_and_hold_order_lock(cancel_user, order_id):
+                cancelled = real_cancel_order(cancel_user, order_id)
+                cancellation_locked.set()
+                if not release_cancellation.wait(timeout=10):
+                    raise TimeoutError("Cancellation lock release timed out.")
+                return cancelled
+
+            with patch(
+                "conversations.services.cancel_order",
+                side_effect=cancel_and_hold_order_lock,
+            ):
+                cancellation_future = executor.submit(
+                    attempt_cancellation,
+                    "twiggy_cancel_holder",
+                )
+                assert cancellation_locked.wait(timeout=10)
+                try:
+                    # advance_due_orders uses SKIP LOCKED, so it must leave the
+                    # in-flight cancelled row untouched and return zero updates.
+                    assert advance_due_orders(now=future_time) == 0
+                finally:
+                    release_cancellation.set()
+                result = cancellation_future.result(timeout=15)
+                assert result is not None
+
+    order.refresh_from_db()
+    action.refresh_from_db()
+    if advancement_first:
+        assert order.status == Order.Status.PREPARING
+        assert action.status == PendingAction.Status.INVALIDATED
+        assert action.completed_at is None
+    else:
+        assert order.status == Order.Status.CANCELLED
+        assert action.status == PendingAction.Status.COMPLETED
+        assert action.completed_at is not None

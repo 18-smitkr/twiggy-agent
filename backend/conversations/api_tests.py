@@ -634,7 +634,9 @@ def test_blocked_place_or_cancel_proposal_stays_unexecuted(blocked_action):
         assert "not been placed" in response_text
         assert "explicit confirmation flow" in response_text
     else:
-        assert "cancellation is not available yet" in response_text
+        assert "haven't cancelled an order" in response_text.lower()
+        assert "select one of your eligible orders" in response_text.lower()
+        assert "confirm that preview explicitly" in response_text.lower()
     assert PendingAction.objects.count() == 0
     assert Order.objects.count() == 0
     assert OrderConfirmation.objects.count() == 0
@@ -1151,3 +1153,189 @@ def test_confirmation_api_rolls_back_all_order_work_on_placement_failure():
     assert Order.objects.count() == 0
     assert OrderConfirmation.objects.count() == 0
     assert CartItem.objects.filter(cart__user=user).exists()
+
+
+def cancellation_preview_url(conversation, order):
+    return f"/api/conversations/{conversation.pk}/orders/{order.pk}/cancellation-previews/"
+
+
+def cancellation_confirmation_url(conversation, action):
+    return (
+        f"/api/conversations/{conversation.pk}/pending-actions/{action.pk}/"
+        "confirm-cancellation/"
+    )
+
+
+def make_api_order(user, status=Order.Status.PLACED):
+    restaurant = Restaurant.objects.create(
+        name=f"Cancellation restaurant {user.username}",
+        city="Bengaluru",
+        is_open=True,
+    )
+    return Order.objects.create(
+        user=user,
+        restaurant=restaurant,
+        status=status,
+        subtotal=Decimal("50.00"),
+        delivery_fee=Decimal("0.00"),
+        total=Decimal("50.00"),
+        delivery_address="Safe address",
+    )
+
+
+@pytest.mark.django_db
+@pytest.mark.parametrize("order_status", [Order.Status.PLACED, Order.Status.ACCEPTED])
+def test_cancellation_preview_is_authenticated_and_does_not_cancel_order(order_status):
+    user = make_user(f"cancel-preview-{order_status.lower()}")
+    conversation = Conversation.objects.create(user=user, title="Cancellation")
+    order = make_api_order(user, order_status)
+    client, _token = authenticated_client(user)
+
+    with (
+        patch("conversations.views.run_agent", new=AsyncMock()) as agent,
+        patch("genie.mcp_client.MCPClient.call_tool", new=AsyncMock()) as mcp_call,
+    ):
+        response = client.post(cancellation_preview_url(conversation, order), {}, format="json")
+
+    assert response.status_code == 201
+    action = PendingAction.objects.get(pk=response.data["pending_action_id"])
+    assert action.action_type == PendingAction.ActionType.ORDER_CANCELLATION
+    assert action.status == PendingAction.Status.AWAITING_CONFIRMATION
+    assert action.target_order_id == order.pk
+    assert action.expires_at > timezone.now()
+    assert response.data["order"]["status"] == order_status
+    order.refresh_from_db()
+    assert order.status == order_status
+    agent.assert_not_awaited()
+    mcp_call.assert_not_awaited()
+
+
+@pytest.mark.django_db
+def test_cancellation_preview_serializes_order_status_from_locked_pending_action():
+    user = make_user("cancel-preview-authoritative-status")
+    conversation = Conversation.objects.create(user=user, title="Cancellation")
+    order = make_api_order(user, Order.Status.PLACED)
+    client, _token = authenticated_client(user)
+    real_create = create_order_cancellation_pending_action
+
+    def advance_before_locked_preview(preview_user, preview_conversation, initial_order):
+        # This runs after the view's initial lookup but before the service locks
+        # and reads the authoritative order row.
+        Order.objects.filter(pk=initial_order.pk).update(status=Order.Status.ACCEPTED)
+        return real_create(preview_user, preview_conversation, initial_order)
+
+    with patch(
+        "conversations.views.create_order_cancellation_pending_action",
+        side_effect=advance_before_locked_preview,
+    ):
+        response = client.post(cancellation_preview_url(conversation, order), {}, format="json")
+
+    assert response.status_code == 201
+    pending_action = PendingAction.objects.get(pk=response.data["pending_action_id"])
+    assert pending_action.target_order.status == Order.Status.ACCEPTED
+    assert response.data["order"]["status"] == Order.Status.ACCEPTED
+
+
+@pytest.mark.django_db
+def test_cancellation_preview_rejects_authentication_ownership_and_invalid_status():
+    owner = make_user("cancel-preview-owner")
+    other = make_user("cancel-preview-other")
+    conversation = Conversation.objects.create(user=owner, title="Private")
+    foreign_conversation = Conversation.objects.create(user=other, title="Other")
+    order = make_api_order(owner)
+    client, _token = authenticated_client(owner)
+    other_client, _other_token = authenticated_client(other)
+    anonymous = APIClient()
+
+    assert anonymous.post(cancellation_preview_url(conversation, order), {}, format="json").status_code == 401
+    assert other_client.post(cancellation_preview_url(conversation, order), {}, format="json").status_code == 404
+    assert client.post(cancellation_preview_url(foreign_conversation, order), {}, format="json").status_code == 404
+    assert client.post(
+        cancellation_preview_url(conversation, order), {"user_id": owner.pk}, format="json"
+    ).status_code == 400
+
+    Order.objects.filter(pk=order.pk).update(status=Order.Status.PREPARING)
+    response = client.post(cancellation_preview_url(conversation, order), {}, format="json")
+    assert response.status_code == 409
+    assert not PendingAction.objects.exists()
+
+
+@pytest.mark.django_db
+def test_cancellation_confirmation_returns_safe_success_without_agent_or_mcp():
+    user = make_user("cancel-confirm-api")
+    conversation = Conversation.objects.create(user=user, title="Cancellation")
+    order = make_api_order(user)
+    action = create_order_cancellation_pending_action(user, conversation, order)
+    client, _token = authenticated_client(user)
+
+    with (
+        patch("conversations.views.run_agent", new=AsyncMock()) as agent,
+        patch("genie.mcp_client.MCPClient.call_tool", new=AsyncMock()) as mcp_call,
+    ):
+        response = client.post(cancellation_confirmation_url(conversation, action), {}, format="json")
+
+    assert response.status_code == 200
+    assert response.data["status"] == PendingAction.Status.COMPLETED
+    assert response.data["order"]["status"] == Order.Status.CANCELLED
+    assert set(response.data) == {"pending_action_id", "status", "completed_at", "order"}
+    assert "confirmation_id" not in response.content.decode()
+    assert "authorized_actions" not in response.content.decode()
+    action.refresh_from_db()
+    assert action.target_order_id == order.pk
+    assert action.result_order_id is None
+    agent.assert_not_awaited()
+    mcp_call.assert_not_awaited()
+
+
+@pytest.mark.django_db
+def test_cancellation_confirmation_rejects_unauthenticated_foreign_and_replayed_requests():
+    owner = make_user("cancel-confirm-owner")
+    other = make_user("cancel-confirm-other")
+    conversation = Conversation.objects.create(user=owner, title="Owner")
+    other_conversation = Conversation.objects.create(user=owner, title="Other")
+    order = make_api_order(owner)
+    action = create_order_cancellation_pending_action(owner, conversation, order)
+    owner_client, _token = authenticated_client(owner)
+    other_client, _other_token = authenticated_client(other)
+    anonymous = APIClient()
+
+    assert anonymous.post(cancellation_confirmation_url(conversation, action), {}, format="json").status_code == 401
+    assert other_client.post(cancellation_confirmation_url(conversation, action), {}, format="json").status_code == 404
+    assert owner_client.post(cancellation_confirmation_url(other_conversation, action), {}, format="json").status_code == 404
+    assert owner_client.post(
+        cancellation_confirmation_url(conversation, action), {"approved": True}, format="json"
+    ).status_code == 400
+    assert owner_client.post(cancellation_confirmation_url(conversation, action), {}, format="json").status_code == 200
+    assert owner_client.post(cancellation_confirmation_url(conversation, action), {}, format="json").status_code == 409
+
+
+@pytest.mark.django_db
+def test_cancellation_confirmation_rejects_expired_stale_and_wrong_type_actions():
+    user = make_user("cancel-confirm-invalid")
+    conversation = Conversation.objects.create(user=user, title="Cancellation")
+    client, _token = authenticated_client(user)
+
+    expired_order = make_api_order(user)
+    expired = create_order_cancellation_pending_action(user, conversation, expired_order)
+    PendingAction.objects.filter(pk=expired.pk).update(
+        expires_at=timezone.now() - timedelta(seconds=1)
+    )
+    response = client.post(cancellation_confirmation_url(conversation, expired), {}, format="json")
+    expired.refresh_from_db()
+    assert response.status_code == 409
+    assert expired.status == PendingAction.Status.EXPIRED
+    expired_order.refresh_from_db()
+    assert expired_order.status == Order.Status.PLACED
+
+    stale_order = make_api_order(user)
+    stale = create_order_cancellation_pending_action(user, conversation, stale_order)
+    Order.objects.filter(pk=stale_order.pk).update(status=Order.Status.PREPARING)
+    response = client.post(cancellation_confirmation_url(conversation, stale), {}, format="json")
+    stale.refresh_from_db()
+    assert response.status_code == 409
+    assert stale.status == PendingAction.Status.INVALIDATED
+
+    add_cart_item(user)
+    placement = create_order_placement_pending_action(user, conversation)
+    response = client.post(cancellation_confirmation_url(conversation, placement), {}, format="json")
+    assert response.status_code == 409

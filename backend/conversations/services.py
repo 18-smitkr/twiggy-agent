@@ -16,6 +16,7 @@ from orders.services import (
     OrderRuleViolation,
     build_order_preview,
     create_order_confirmation,
+    cancel_order,
     place_confirmed_order,
 )
 
@@ -302,6 +303,64 @@ def confirm_order_placement(
     if order is None:
         raise PendingActionError("Order placement could not be completed.")
     return order, action
+
+
+def confirm_order_cancellation(
+    user: Any,
+    conversation: Conversation | int,
+    pending_action: PendingAction | int,
+) -> tuple[Order, PendingAction]:
+    """Atomically cancel an owned order after explicit conversation confirmation."""
+    _require_authenticated_user(user)
+    rejected = False
+    cancelled_order = None
+
+    try:
+        with transaction.atomic():
+            owned_conversation = _lock_owned_conversation(user, conversation)
+            action = _lock_owned_action(user, owned_conversation, pending_action)
+            if action.action_type != PendingAction.ActionType.ORDER_CANCELLATION:
+                raise PendingActionError("Pending action is not an order cancellation.")
+            if action.status != PendingAction.Status.AWAITING_CONFIRMATION:
+                raise PendingActionError("Pending action is not awaiting confirmation.")
+            if action.expires_at <= timezone.now():
+                action.status = PendingAction.Status.EXPIRED
+                action.save(update_fields=("status", "updated_at"))
+                rejected = True
+            else:
+                try:
+                    order = Order.objects.select_for_update().get(
+                        pk=action.target_order_id,
+                        user_id=user.pk,
+                    )
+                except Order.DoesNotExist:
+                    action.status = PendingAction.Status.INVALIDATED
+                    action.save(update_fields=("status", "updated_at"))
+                    rejected = True
+                else:
+                    # Acquiring the order lock can take time; expiry is checked again
+                    # before the current order status is trusted or cancellation runs.
+                    if action.expires_at <= timezone.now():
+                        action.status = PendingAction.Status.EXPIRED
+                        action.save(update_fields=("status", "updated_at"))
+                        rejected = True
+                    elif order.status not in (Order.Status.PLACED, Order.Status.ACCEPTED):
+                        action.status = PendingAction.Status.INVALIDATED
+                        action.save(update_fields=("status", "updated_at"))
+                        rejected = True
+                    else:
+                        cancelled_order = cancel_order(user, order.pk)
+                        action.status = PendingAction.Status.COMPLETED
+                        action.completed_at = timezone.now()
+                        action.save(update_fields=("status", "completed_at", "updated_at"))
+    except OrderRuleViolation:
+        # Let the outer transaction roll back any partial service work.
+        raise PendingActionError("Order cancellation could not be completed.") from None
+
+    # Raise after commit so stale/expired action transitions persist.
+    if rejected:
+        raise PendingActionError("Order cancellation is no longer available.")
+    return cancelled_order, action
 
 
 @transaction.atomic
