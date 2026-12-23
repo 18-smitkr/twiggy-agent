@@ -1,17 +1,23 @@
+from concurrent.futures import ThreadPoolExecutor
 from datetime import timedelta
 from decimal import Decimal
+from threading import Barrier
+from types import SimpleNamespace
+from unittest.mock import patch
 
 import pytest
 from django.contrib.auth import get_user_model
-from django.db import IntegrityError, transaction
+from django.db import IntegrityError, connection, transaction
 from django.db.models.deletion import ProtectedError
 from django.test import override_settings
+from django.db import close_old_connections, connections
 from django.utils import timezone
 
 from cart.models import Cart, CartItem
 from conversations.models import Conversation, PendingAction
 from conversations.services import (
     PendingActionError,
+    confirm_order_placement,
     create_order_cancellation_pending_action,
     create_order_placement_pending_action,
     invalidate_pending_action,
@@ -20,7 +26,7 @@ from conversations.services import (
 )
 from menu.models import Dish
 from orders.models import Order, OrderConfirmation
-from orders.services import build_order_preview
+from orders.services import build_order_preview, place_confirmed_order
 from restaurants.models import Restaurant
 
 
@@ -77,6 +83,12 @@ def make_order(user, *, status=Order.Status.PLACED):
         total=Decimal("100.00"),
         delivery_address=user.address,
     )
+
+
+def set_postgres_concurrency_timeouts():
+    with connections["default"].cursor() as cursor:
+        cursor.execute("SET lock_timeout = '10s'")
+        cursor.execute("SET statement_timeout = '20s'")
 
 
 @pytest.mark.django_db
@@ -432,3 +444,405 @@ def test_pending_action_has_no_raw_confirmation_or_credential_fields():
     assert "confirmation_token" not in field_names
     assert "jwt" not in field_names
     assert "metadata" not in field_names
+
+
+@pytest.mark.django_db
+@override_settings(
+    ORDER_HIGH_VALUE_THRESHOLD=Decimal("1000.00"),
+    ORDER_DELIVERY_FEE=Decimal("5.00"),
+)
+def test_confirm_order_placement_places_low_value_order_and_clears_cart():
+    user = make_user("confirm-low-value")
+    conversation = make_conversation(user)
+    snapshot = make_snapshot(user, price=Decimal("25.00"), quantity=2)
+    action = create_order_placement_pending_action(user, conversation)
+
+    order, completed_action = confirm_order_placement(user, conversation, action)
+
+    assert completed_action.status == PendingAction.Status.COMPLETED
+    assert completed_action.result_order == order
+    assert completed_action.completed_at is not None
+    assert order.subtotal == snapshot.subtotal
+    assert order.delivery_fee == snapshot.delivery_fee
+    assert order.total == snapshot.total
+    assert order.delivery_address == snapshot.delivery_address
+    item = order.items.get()
+    assert item.dish_name_snapshot == snapshot.items[0].dish.name
+    assert item.unit_price_snapshot == snapshot.items[0].dish.price
+    assert item.quantity == snapshot.items[0].quantity
+    assert item.line_total == snapshot.items[0].dish.price * snapshot.items[0].quantity
+    assert not CartItem.objects.filter(cart__user=user).exists()
+    assert Cart.objects.get(user=user).restaurant_id is None
+    confirmation = OrderConfirmation.objects.get(user=user)
+    assert confirmation.consumed_at is not None
+    assert order.pk == confirmation.user.orders.get().pk
+
+
+@pytest.mark.django_db
+@override_settings(ORDER_HIGH_VALUE_THRESHOLD=Decimal("100.00"))
+def test_confirm_order_placement_succeeds_after_high_value_approval():
+    user = make_user("confirm-high-value")
+    conversation = make_conversation(user)
+    snapshot = make_snapshot(user, price=Decimal("100.00"), quantity=2)
+    action = create_order_placement_pending_action(user, conversation)
+    approved = record_high_value_approval(
+        user,
+        conversation,
+        action,
+    )
+
+    order, completed_action = confirm_order_placement(user, conversation, approved)
+
+    assert completed_action.status == PendingAction.Status.COMPLETED
+    assert completed_action.result_order == order
+    assert completed_action.high_value_approved_at is not None
+    assert order.total == snapshot.total
+    confirmation = OrderConfirmation.objects.get(user=user)
+    assert confirmation.high_value_approved is True
+    assert confirmation.consumed_at is not None
+
+
+@pytest.mark.django_db
+@override_settings(ORDER_HIGH_VALUE_THRESHOLD=Decimal("100.00"))
+def test_high_value_placement_without_approval_is_invalidated_and_not_placed():
+    user = make_user("confirm-missing-approval")
+    conversation = make_conversation(user)
+    make_snapshot(user, price=Decimal("100.00"), quantity=2)
+    action = create_order_placement_pending_action(user, conversation)
+    PendingAction.objects.filter(pk=action.pk).update(
+        status=PendingAction.Status.AWAITING_CONFIRMATION,
+    )
+    action.refresh_from_db()
+
+    with pytest.raises(PendingActionError, match="renewed approval"):
+        confirm_order_placement(user, conversation, action)
+
+    action.refresh_from_db()
+    assert action.status == PendingAction.Status.INVALIDATED
+    assert Order.objects.count() == 0
+    assert OrderConfirmation.objects.count() == 0
+
+
+@pytest.mark.django_db
+@override_settings(ORDER_HIGH_VALUE_THRESHOLD=Decimal("1000.00"))
+def test_changed_high_value_threshold_invalidates_low_value_pending_action():
+    user = make_user("confirm-threshold-changed")
+    conversation = make_conversation(user)
+    make_snapshot(user, price=Decimal("100.00"), quantity=2)
+    action = create_order_placement_pending_action(user, conversation)
+    assert action.status == PendingAction.Status.AWAITING_CONFIRMATION
+
+    with override_settings(ORDER_HIGH_VALUE_THRESHOLD=Decimal("100.00")):
+        with pytest.raises(PendingActionError, match="renewed approval"):
+            confirm_order_placement(user, conversation, action)
+
+    action.refresh_from_db()
+    assert action.status == PendingAction.Status.INVALIDATED
+    assert Order.objects.count() == 0
+    assert OrderConfirmation.objects.count() == 0
+
+
+@pytest.mark.django_db
+def test_confirmation_rejects_unowned_or_wrong_type_actions():
+    owner = make_user("confirm-owner")
+    other = make_user("confirm-other")
+    conversation = make_conversation(owner)
+    snapshot = make_snapshot(owner, price=Decimal("25.00"), quantity=2)
+    action = create_order_placement_pending_action(owner, conversation)
+
+    with pytest.raises(PendingActionError, match="Conversation not found"):
+        confirm_order_placement(other, conversation, action)
+
+    other_conversation = make_conversation(owner, "Other")
+    with pytest.raises(PendingActionError, match="Pending action not found"):
+        confirm_order_placement(owner, other_conversation, action)
+
+    order = make_order(owner)
+    cancellation = create_order_cancellation_pending_action(owner, conversation, order)
+    with pytest.raises(PendingActionError, match="not an order placement"):
+        confirm_order_placement(owner, conversation, cancellation)
+
+    assert Order.objects.count() == 1
+    assert OrderConfirmation.objects.count() == 0
+    assert snapshot.total > 0
+
+
+@pytest.mark.django_db
+def test_expired_and_invalidated_actions_cannot_be_confirmed():
+    expired_user = make_user("confirm-expired")
+    expired_conversation = make_conversation(expired_user)
+    make_snapshot(expired_user, price=Decimal("25.00"), quantity=2)
+    expired_action = create_order_placement_pending_action(
+        expired_user,
+        expired_conversation,
+    )
+    PendingAction.objects.filter(pk=expired_action.pk).update(
+        expires_at=timezone.now() - timedelta(seconds=1)
+    )
+
+    with pytest.raises(PendingActionError, match="expired"):
+        confirm_order_placement(expired_user, expired_conversation, expired_action)
+
+    invalid_user = make_user("confirm-invalidated")
+    invalid_conversation = make_conversation(invalid_user)
+    make_snapshot(invalid_user, price=Decimal("25.00"), quantity=2)
+    invalid_action = create_order_placement_pending_action(
+        invalid_user,
+        invalid_conversation,
+    )
+    invalidate_pending_action(invalid_user, invalid_conversation, invalid_action)
+
+    with pytest.raises(PendingActionError, match="not awaiting confirmation"):
+        confirm_order_placement(invalid_user, invalid_conversation, invalid_action)
+
+    assert Order.objects.count() == 0
+    assert OrderConfirmation.objects.count() == 0
+
+
+@pytest.mark.django_db
+def test_action_expiring_during_preview_lock_acquisition_is_rejected():
+    user = make_user("confirm-expires-during-preview")
+    conversation = make_conversation(user)
+    make_snapshot(user, price=Decimal("25.00"), quantity=2)
+    action = create_order_placement_pending_action(user, conversation)
+    times = iter(
+        (
+            action.expires_at - timedelta(microseconds=1),
+            action.expires_at + timedelta(microseconds=1),
+        )
+    )
+
+    # Preview remains real; the service clock advances only after the preview
+    # has acquired its cart-related locks.
+    with patch(
+        "conversations.services.timezone",
+        SimpleNamespace(now=lambda: next(times)),
+    ):
+        with pytest.raises(PendingActionError, match="expired"):
+            confirm_order_placement(user, conversation, action)
+
+    action.refresh_from_db()
+    assert action.status == PendingAction.Status.AWAITING_CONFIRMATION
+    assert Order.objects.count() == 0
+    assert OrderConfirmation.objects.count() == 0
+    assert CartItem.objects.filter(cart__user=user).exists()
+
+
+@pytest.mark.django_db
+@pytest.mark.parametrize("changed_field", ["quantity", "price", "address"])
+def test_cart_or_delivery_changes_invalidate_confirmation(changed_field):
+    user = make_user(f"confirm-changed-{changed_field}")
+    conversation = make_conversation(user)
+    _snapshot = make_snapshot(user, price=Decimal("25.00"), quantity=2)
+    action = create_order_placement_pending_action(user, conversation)
+    cart_item = CartItem.objects.select_related("dish").get(cart__user=user)
+    if changed_field == "quantity":
+        cart_item.quantity = 3
+        cart_item.save(update_fields=("quantity", "updated_at"))
+    elif changed_field == "price":
+        cart_item.dish.price = Decimal("30.00")
+        cart_item.dish.save(update_fields=("price",))
+    else:
+        user.address = "99 Changed Road, Bengaluru"
+        user.save(update_fields=("address",))
+
+    with pytest.raises(PendingActionError, match="preview changed"):
+        confirm_order_placement(user, conversation, action)
+
+    action.refresh_from_db()
+    assert action.status == PendingAction.Status.INVALIDATED
+    assert Order.objects.count() == 0
+    assert OrderConfirmation.objects.count() == 0
+
+
+@pytest.mark.django_db
+@pytest.mark.parametrize("invalid_state", ["unavailable", "closed"])
+def test_unavailable_dish_or_closed_restaurant_invalidates_confirmation(invalid_state):
+    user = make_user(f"confirm-invalid-{invalid_state}")
+    conversation = make_conversation(user)
+    make_snapshot(user, price=Decimal("25.00"), quantity=2)
+    action = create_order_placement_pending_action(user, conversation)
+    item = CartItem.objects.select_related("dish__restaurant").get(cart__user=user)
+    if invalid_state == "unavailable":
+        item.dish.is_available = False
+        item.dish.save(update_fields=("is_available",))
+    else:
+        item.dish.restaurant.is_open = False
+        item.dish.restaurant.save(update_fields=("is_open",))
+
+    with pytest.raises(PendingActionError, match="preview changed"):
+        confirm_order_placement(user, conversation, action)
+
+    action.refresh_from_db()
+    assert action.status == PendingAction.Status.INVALIDATED
+    assert Order.objects.count() == 0
+    assert OrderConfirmation.objects.count() == 0
+
+
+@pytest.mark.django_db
+def test_duplicate_confirmation_is_single_use():
+    user = make_user("confirm-duplicate")
+    conversation = make_conversation(user)
+    make_snapshot(user, price=Decimal("25.00"), quantity=2)
+    action = create_order_placement_pending_action(user, conversation)
+
+    order, completed_action = confirm_order_placement(user, conversation, action)
+    with pytest.raises(PendingActionError, match="not awaiting confirmation"):
+        confirm_order_placement(user, conversation, action)
+
+    assert completed_action.status == PendingAction.Status.COMPLETED
+    assert Order.objects.count() == 1
+    assert Order.objects.get(pk=order.pk) == completed_action.result_order
+    assert OrderConfirmation.objects.count() == 1
+
+
+@pytest.mark.django_db
+def test_second_pending_action_for_same_cart_cannot_place_duplicate_order():
+    user = make_user("confirm-multiple-pending")
+    conversation = make_conversation(user)
+    make_snapshot(user, price=Decimal("25.00"), quantity=2)
+    first = create_order_placement_pending_action(user, conversation)
+    second = create_order_placement_pending_action(user, conversation)
+
+    first_order, _first_completed = confirm_order_placement(user, conversation, first)
+    with pytest.raises(PendingActionError, match="preview changed"):
+        confirm_order_placement(user, conversation, second)
+
+    second.refresh_from_db()
+    assert second.status == PendingAction.Status.INVALIDATED
+    assert Order.objects.count() == 1
+    assert Order.objects.get(pk=first_order.pk).items.count() == 1
+    assert OrderConfirmation.objects.count() == 1
+
+
+@pytest.mark.django_db
+def test_failed_final_placement_rolls_back_confirmation_order_cart_and_action():
+    user = make_user("confirm-rollback")
+    conversation = make_conversation(user)
+    make_snapshot(user, price=Decimal("25.00"), quantity=2)
+    action = create_order_placement_pending_action(user, conversation)
+
+    def place_then_fail(placed_user, confirmation_id):
+        place_confirmed_order(placed_user, confirmation_id)
+        raise RuntimeError("simulated post-placement failure")
+
+    with pytest.raises(RuntimeError, match="simulated post-placement failure"):
+        with pytest.MonkeyPatch.context() as monkeypatch:
+            monkeypatch.setattr(
+                "conversations.services.place_confirmed_order",
+                place_then_fail,
+            )
+            confirm_order_placement(user, conversation, action)
+
+    action.refresh_from_db()
+    assert action.status == PendingAction.Status.AWAITING_CONFIRMATION
+    assert action.result_order is None
+    assert action.completed_at is None
+    assert Order.objects.count() == 0
+    assert OrderConfirmation.objects.count() == 0
+    assert CartItem.objects.filter(cart__user=user).exists()
+
+
+@pytest.mark.django_db(transaction=True)
+@pytest.mark.parametrize("different_conversations", [False, True])
+@pytest.mark.skipif(
+    connection.vendor != "postgresql",
+    reason="Concurrent row-lock verification requires PostgreSQL.",
+)
+def test_concurrent_distinct_actions_for_same_cart_place_only_one_order(
+    different_conversations,
+):
+    user = make_user("confirm-concurrent")
+    conversation = make_conversation(user)
+    second_conversation = (
+        make_conversation(user, "Second concurrent conversation")
+        if different_conversations
+        else conversation
+    )
+    make_snapshot(user, price=Decimal("25.00"), quantity=2)
+    first_action = create_order_placement_pending_action(user, conversation)
+    second_action = create_order_placement_pending_action(user, second_conversation)
+    barrier = Barrier(2)
+
+    def attempt_confirmation(conversation_id, action_id):
+        close_old_connections()
+        try:
+            set_postgres_concurrency_timeouts()
+            thread_user = User.objects.get(pk=user.pk)
+            thread_conversation = Conversation.objects.get(pk=conversation_id)
+            barrier.wait(timeout=10)
+            return confirm_order_placement(thread_user, thread_conversation, action_id)
+        except PendingActionError:
+            return None
+        finally:
+            connections.close_all()
+
+    with ThreadPoolExecutor(max_workers=2) as executor:
+        futures = [
+            executor.submit(attempt_confirmation, conversation.pk, first_action.pk),
+            executor.submit(
+                attempt_confirmation,
+                second_conversation.pk,
+                second_action.pk,
+            ),
+        ]
+        results = [future.result(timeout=30) for future in futures]
+
+    assert sum(result is not None for result in results) == 1
+    assert Order.objects.count() == 1
+    assert OrderConfirmation.objects.count() == 1
+    first_action.refresh_from_db()
+    second_action.refresh_from_db()
+    actions = (first_action, second_action)
+    assert sum(action.status == PendingAction.Status.COMPLETED for action in actions) == 1
+    assert sum(action.status == PendingAction.Status.INVALIDATED for action in actions) == 1
+    completed_action = next(
+        action for action in actions if action.status == PendingAction.Status.COMPLETED
+    )
+    invalidated_action = next(
+        action for action in actions if action.status == PendingAction.Status.INVALIDATED
+    )
+    assert completed_action.result_order_id is not None
+    assert completed_action.completed_at is not None
+    assert invalidated_action.result_order_id is None
+    assert OrderConfirmation.objects.get(user=user).consumed_at is not None
+    assert not CartItem.objects.filter(cart__user=user).exists()
+    assert Cart.objects.get(user=user).restaurant_id is None
+
+
+@pytest.mark.django_db(transaction=True)
+@pytest.mark.skipif(
+    connection.vendor != "postgresql",
+    reason="Concurrent row-lock verification requires PostgreSQL.",
+)
+def test_concurrent_confirmations_for_same_action_place_only_one_order():
+    user = make_user("confirm-same-action-concurrent")
+    conversation = make_conversation(user)
+    make_snapshot(user, price=Decimal("25.00"), quantity=2)
+    action = create_order_placement_pending_action(user, conversation)
+    barrier = Barrier(2)
+
+    def attempt_confirmation():
+        close_old_connections()
+        try:
+            set_postgres_concurrency_timeouts()
+            thread_user = User.objects.get(pk=user.pk)
+            thread_conversation = Conversation.objects.get(pk=conversation.pk)
+            barrier.wait(timeout=10)
+            return confirm_order_placement(thread_user, thread_conversation, action.pk)
+        except PendingActionError:
+            return None
+        finally:
+            connections.close_all()
+
+    with ThreadPoolExecutor(max_workers=2) as executor:
+        futures = [executor.submit(attempt_confirmation) for _ in range(2)]
+        results = [future.result(timeout=30) for future in futures]
+
+    assert sum(result is not None for result in results) == 1
+    assert Order.objects.count() == 1
+    assert OrderConfirmation.objects.count() == 1
+    action.refresh_from_db()
+    assert action.status == PendingAction.Status.COMPLETED
+    assert action.result_order_id == Order.objects.get().pk
+    assert not CartItem.objects.filter(cart__user=user).exists()

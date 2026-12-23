@@ -14,6 +14,7 @@ from genie.agent import MAX_HISTORY_MESSAGES, AgentOutcome, run_agent
 from conversations.models import Conversation, Message, PendingAction
 from conversations.services import (
     PendingActionError,
+    confirm_order_placement,
     create_order_placement_pending_action,
     record_high_value_approval,
 )
@@ -26,6 +27,7 @@ from conversations.serializers import (
     validate_no_sensitive_tokens,
 )
 from orders.services import serialize_order_preview
+from orders.serializers import OrderSerializer
 
 
 def _unsafe_conversation_response() -> Response:
@@ -123,6 +125,57 @@ class HighValueApprovalView(APIView):
                 "expires_at": approved_action.expires_at,
             },
             status=status.HTTP_200_OK,
+        )
+
+
+class OrderPlacementConfirmationView(APIView):
+    permission_classes = [IsAuthenticated]
+
+    def post(
+        self,
+        request: Request,
+        conversation_id: int,
+        action_id: int,
+    ) -> Response:
+        conversation = get_object_or_404(
+            Conversation,
+            pk=conversation_id,
+            user=request.user,
+        )
+        serializer = EmptyRequestSerializer(data=request.data)
+        serializer.is_valid(raise_exception=True)
+        pending_action = get_object_or_404(
+            PendingAction,
+            pk=action_id,
+            conversation_id=conversation.pk,
+            user=request.user,
+        )
+
+        try:
+            order, completed_action = confirm_order_placement(
+                request.user,
+                conversation,
+                pending_action,
+            )
+        except PendingActionError:
+            return Response(
+                {"detail": "This order preview is invalid, expired, or no longer confirmable."},
+                status=status.HTTP_409_CONFLICT,
+            )
+        except Exception:
+            return Response(
+                {"detail": "Order placement could not be completed. Please try again."},
+                status=status.HTTP_503_SERVICE_UNAVAILABLE,
+            )
+
+        return Response(
+            {
+                "pending_action_id": completed_action.pk,
+                "status": completed_action.status,
+                "completed_at": completed_action.completed_at,
+                "order": OrderSerializer(order).data,
+            },
+            status=status.HTTP_201_CREATED,
         )
 
 
@@ -249,9 +302,14 @@ class ConversationMessagesView(APIView):
                         "I couldn't prepare an order preview because your cart is unavailable. "
                         "Please review your cart and try again."
                     )
-            elif agent_result.blocked_action in {"place_order", "cancel_order"}:
+            elif agent_result.blocked_action == "place_order":
                 assistant_content = (
-                    "Explicit order confirmation is not available yet, so I haven't changed any order."
+                    "Your order has not been placed. Please confirm the pending order preview "
+                    "through the explicit confirmation flow."
+                )
+            elif agent_result.blocked_action == "cancel_order":
+                assistant_content = (
+                    "Order cancellation is not available yet, so I haven't changed any order."
                 )
             elif agent_result.blocked_action is None:
                 assistant_content = agent_result.response

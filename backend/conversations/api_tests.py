@@ -12,7 +12,11 @@ from rest_framework_simplejwt.tokens import AccessToken
 
 from cart.models import Cart, CartItem
 from conversations.models import Conversation, Message, PendingAction
-from conversations.services import create_order_placement_pending_action
+from conversations.services import (
+    create_order_cancellation_pending_action,
+    create_order_placement_pending_action,
+    record_high_value_approval,
+)
 from genie.agent import AgentOutcome
 from menu.models import Dish
 from orders.models import Order, OrderConfirmation
@@ -625,7 +629,12 @@ def test_blocked_place_or_cancel_proposal_stays_unexecuted(blocked_action):
         )
 
     assert response.status_code == 201
-    assert "not available yet" in response.data["assistant_message"]["content"]
+    response_text = response.data["assistant_message"]["content"]
+    if blocked_action == "place_order":
+        assert "not been placed" in response_text
+        assert "explicit confirmation flow" in response_text
+    else:
+        assert "cancellation is not available yet" in response_text
     assert PendingAction.objects.count() == 0
     assert Order.objects.count() == 0
     assert OrderConfirmation.objects.count() == 0
@@ -658,6 +667,13 @@ def approval_url(conversation, action):
     return (
         f"/api/conversations/{conversation.pk}/pending-actions/"
         f"{action.pk}/approve-high-value/"
+    )
+
+
+def confirmation_url(conversation, action):
+    return (
+        f"/api/conversations/{conversation.pk}/pending-actions/"
+        f"{action.pk}/confirm/"
     )
 
 
@@ -872,3 +888,266 @@ def test_high_value_approval_cannot_be_reused_after_transition():
     assert pending_action.high_value_approved_at is not None
     assert Order.objects.count() == 0
     assert OrderConfirmation.objects.count() == 0
+
+
+@pytest.mark.django_db
+@override_settings(ORDER_HIGH_VALUE_THRESHOLD=Decimal("1000.00"))
+def test_low_value_confirmation_places_order_and_returns_safe_order_serializer():
+    user = make_user("confirm-low-api")
+    conversation = Conversation.objects.create(user=user, title="Preview")
+    add_cart_item(user, price=Decimal("25.00"))
+    pending_action = create_order_placement_pending_action(user, conversation)
+    client, _token = authenticated_client(user)
+
+    with (
+        patch("conversations.views.run_agent", new=AsyncMock()) as agent,
+        patch("genie.mcp_client.MCPClient.call_tool", new=AsyncMock()) as mcp_call,
+    ):
+        response = client.post(confirmation_url(conversation, pending_action), {}, format="json")
+
+    assert response.status_code == 201
+    pending_action.refresh_from_db()
+    assert pending_action.status == PendingAction.Status.COMPLETED
+    assert pending_action.result_order_id == response.data["order"]["id"]
+    assert pending_action.completed_at is not None
+    assert response.data["order"]["status"] == Order.Status.PLACED
+    assert response.data["order"]["items"][0]["quantity"] == 2
+    assert Order.objects.count() == 1
+    confirmation = OrderConfirmation.objects.get(user=user)
+    assert confirmation.consumed_at is not None
+    assert not CartItem.objects.filter(cart__user=user).exists()
+    agent.assert_not_awaited()
+    mcp_call.assert_not_awaited()
+    body = response.content.decode()
+    for forbidden in (
+        "confirmation_id",
+        "confirmation_token_hash",
+        "cart_fingerprint",
+        "authorized_actions",
+        "user_token",
+    ):
+        assert forbidden not in body
+
+
+@pytest.mark.django_db
+@override_settings(ORDER_HIGH_VALUE_THRESHOLD=Decimal("40.00"))
+def test_high_value_confirmation_succeeds_only_after_explicit_approval():
+    user = make_user("confirm-high-api")
+    conversation = Conversation.objects.create(user=user, title="Preview")
+    add_cart_item(user, price=Decimal("25.00"))
+    pending_action = create_order_placement_pending_action(user, conversation)
+    record_high_value_approval(user, conversation, pending_action)
+    pending_action.refresh_from_db()
+    client, _token = authenticated_client(user)
+
+    response = client.post(confirmation_url(conversation, pending_action), {}, format="json")
+
+    assert response.status_code == 201
+    pending_action.refresh_from_db()
+    assert pending_action.status == PendingAction.Status.COMPLETED
+    assert pending_action.result_order_id == response.data["order"]["id"]
+    assert Order.objects.count() == 1
+    confirmation = OrderConfirmation.objects.get(user=user)
+    assert confirmation.high_value_approved is True
+    assert confirmation.consumed_at is not None
+
+
+@pytest.mark.django_db
+@override_settings(ORDER_HIGH_VALUE_THRESHOLD=Decimal("40.00"))
+def test_confirmation_rejects_high_value_action_without_approval():
+    user = make_user("confirm-unapproved-high")
+    conversation = Conversation.objects.create(user=user, title="Preview")
+    add_cart_item(user, price=Decimal("25.00"))
+    pending_action = create_order_placement_pending_action(user, conversation)
+    PendingAction.objects.filter(pk=pending_action.pk).update(
+        status=PendingAction.Status.AWAITING_CONFIRMATION
+    )
+    client, _token = authenticated_client(user)
+
+    response = client.post(confirmation_url(conversation, pending_action), {}, format="json")
+
+    assert response.status_code == 409
+    pending_action.refresh_from_db()
+    assert pending_action.status == PendingAction.Status.INVALIDATED
+    assert Order.objects.count() == 0
+    assert OrderConfirmation.objects.count() == 0
+
+
+@pytest.mark.django_db
+@override_settings(ORDER_HIGH_VALUE_THRESHOLD=Decimal("1000.00"))
+def test_confirmation_endpoint_requires_authentication():
+    user = make_user("confirm-unauth-api")
+    conversation = Conversation.objects.create(user=user, title="Preview")
+    add_cart_item(user)
+    pending_action = create_order_placement_pending_action(user, conversation)
+    client = APIClient()
+
+    response = client.post(confirmation_url(conversation, pending_action), {}, format="json")
+
+    assert response.status_code in {401, 403}
+    pending_action.refresh_from_db()
+    assert pending_action.status == PendingAction.Status.AWAITING_CONFIRMATION
+    assert Order.objects.count() == 0
+
+
+@pytest.mark.django_db
+@override_settings(ORDER_HIGH_VALUE_THRESHOLD=Decimal("1000.00"))
+def test_confirmation_endpoint_returns_404_for_foreign_conversation_and_action():
+    owner = make_user("confirm-api-owner")
+    other = make_user("confirm-api-other")
+    private_conversation = Conversation.objects.create(user=owner, title="Private")
+    owner_action_conversation = Conversation.objects.create(user=owner, title="Owner action")
+    add_cart_item(owner)
+    pending_action = create_order_placement_pending_action(owner, owner_action_conversation)
+    other_client, _token = authenticated_client(other)
+
+    response = other_client.post(
+        confirmation_url(private_conversation, pending_action), {}, format="json"
+    )
+
+    assert response.status_code == 404
+    owner_client, _token = authenticated_client(owner)
+    cross_conversation = owner_client.post(
+        confirmation_url(private_conversation, pending_action), {}, format="json"
+    )
+    assert cross_conversation.status_code == 404
+    pending_action.refresh_from_db()
+    assert pending_action.status == PendingAction.Status.AWAITING_CONFIRMATION
+    assert Order.objects.count() == 0
+
+
+@pytest.mark.django_db
+@override_settings(ORDER_HIGH_VALUE_THRESHOLD=Decimal("1000.00"))
+def test_confirmation_endpoint_rejects_foreign_action_type_and_unexpected_fields():
+    user = make_user("confirm-api-invalid-action")
+    conversation = Conversation.objects.create(user=user, title="Preview")
+    restaurant = Restaurant.objects.create(
+        name="Cancellation Kitchen",
+        city="Bengaluru",
+        is_open=True,
+    )
+    order = Order.objects.create(
+        user=user,
+        restaurant=restaurant,
+        status=Order.Status.PLACED,
+        subtotal=Decimal("20.00"),
+        delivery_fee=Decimal("0.00"),
+        total=Decimal("20.00"),
+        delivery_address=user.address,
+    )
+    cancellation = create_order_cancellation_pending_action(user, conversation, order)
+    client, _token = authenticated_client(user)
+
+    wrong_type = client.post(confirmation_url(conversation, cancellation), {}, format="json")
+    assert wrong_type.status_code == 409
+    assert Order.objects.get(pk=order.pk).status == Order.Status.PLACED
+
+    add_cart_item(user)
+    placement = create_order_placement_pending_action(user, conversation)
+    invalid_input = client.post(
+        confirmation_url(conversation, placement),
+        {"authorized_actions": {"place_order": {}}, "confirmation_id": "forged"},
+        format="json",
+    )
+    assert invalid_input.status_code == 400
+    placement.refresh_from_db()
+    assert placement.status == PendingAction.Status.AWAITING_CONFIRMATION
+    assert Order.objects.count() == 1
+    assert OrderConfirmation.objects.count() == 0
+
+
+@pytest.mark.django_db
+@override_settings(ORDER_HIGH_VALUE_THRESHOLD=Decimal("1000.00"))
+def test_expired_or_stale_confirmation_is_conflict_and_stale_action_is_invalidated():
+    user = make_user("confirm-api-expired-stale")
+    conversation = Conversation.objects.create(user=user, title="Preview")
+    add_cart_item(user)
+    expired = create_order_placement_pending_action(user, conversation)
+    PendingAction.objects.filter(pk=expired.pk).update(
+        expires_at=timezone.now() - timedelta(seconds=1)
+    )
+    client, _token = authenticated_client(user)
+
+    expired_response = client.post(confirmation_url(conversation, expired), {}, format="json")
+    assert expired_response.status_code == 409
+    assert Order.objects.count() == 0
+    assert OrderConfirmation.objects.count() == 0
+
+    PendingAction.objects.filter(pk=expired.pk).update(
+        status=PendingAction.Status.INVALIDATED,
+        expires_at=timezone.now() + timedelta(minutes=5),
+    )
+    invalidated_response = client.post(
+        confirmation_url(conversation, expired), {}, format="json"
+    )
+    assert invalidated_response.status_code == 409
+    assert Order.objects.count() == 0
+    assert OrderConfirmation.objects.count() == 0
+
+
+@pytest.mark.django_db
+@override_settings(ORDER_HIGH_VALUE_THRESHOLD=Decimal("1000.00"))
+def test_cart_change_returns_conflict_and_persists_invalidation():
+    user = make_user("confirm-api-changed-cart")
+    conversation = Conversation.objects.create(user=user, title="Preview")
+    _cart, dish = add_cart_item(user)
+    pending_action = create_order_placement_pending_action(user, conversation)
+    dish.price = Decimal("30.00")
+    dish.save(update_fields=("price",))
+    client, _token = authenticated_client(user)
+
+    response = client.post(confirmation_url(conversation, pending_action), {}, format="json")
+
+    assert response.status_code == 409
+    pending_action.refresh_from_db()
+    assert pending_action.status == PendingAction.Status.INVALIDATED
+    assert Order.objects.count() == 0
+    assert OrderConfirmation.objects.count() == 0
+
+
+@pytest.mark.django_db
+@override_settings(ORDER_HIGH_VALUE_THRESHOLD=Decimal("1000.00"))
+def test_duplicate_api_confirmation_places_only_one_order():
+    user = make_user("confirm-api-duplicate")
+    conversation = Conversation.objects.create(user=user, title="Preview")
+    add_cart_item(user)
+    pending_action = create_order_placement_pending_action(user, conversation)
+    client, _token = authenticated_client(user)
+
+    first = client.post(confirmation_url(conversation, pending_action), {}, format="json")
+    second = client.post(confirmation_url(conversation, pending_action), {}, format="json")
+
+    assert first.status_code == 201
+    assert second.status_code == 409
+    assert Order.objects.count() == 1
+    assert OrderConfirmation.objects.count() == 1
+
+
+@pytest.mark.django_db
+@override_settings(ORDER_HIGH_VALUE_THRESHOLD=Decimal("1000.00"))
+def test_confirmation_api_rolls_back_all_order_work_on_placement_failure():
+    user = make_user("confirm-api-rollback")
+    conversation = Conversation.objects.create(user=user, title="Preview")
+    add_cart_item(user)
+    pending_action = create_order_placement_pending_action(user, conversation)
+    client, _token = authenticated_client(user)
+
+    def place_then_fail(placed_user, confirmation_id):
+        from orders.services import place_confirmed_order
+
+        place_confirmed_order(placed_user, confirmation_id)
+        raise RuntimeError("simulated placement failure")
+
+    with patch("conversations.services.place_confirmed_order", side_effect=place_then_fail):
+        response = client.post(
+            confirmation_url(conversation, pending_action), {}, format="json"
+        )
+
+    assert response.status_code == 503
+    assert "simulated placement failure" not in response.content.decode()
+    pending_action.refresh_from_db()
+    assert pending_action.status == PendingAction.Status.AWAITING_CONFIRMATION
+    assert pending_action.result_order is None
+    assert Order.objects.count() == 0
+    assert OrderConfirmation.objects.count() == 0
+    assert CartItem.objects.filter(cart__user=user).exists()

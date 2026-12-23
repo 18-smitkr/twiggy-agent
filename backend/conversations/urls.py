@@ -6,6 +6,7 @@ from conversations.views import (
     ConversationMessagesView,
     ConversationOrderPreviewView,
     HighValueApprovalView,
+    OrderPlacementConfirmationView,
 )
 
 
@@ -30,5 +31,10 @@ urlpatterns = [
         "conversations/<int:conversation_id>/pending-actions/<int:action_id>/approve-high-value/",
         HighValueApprovalView.as_view(),
         name="conversation-pending-action-approve-high-value",
+    ),
+    path(
+        "conversations/<int:conversation_id>/pending-actions/<int:action_id>/confirm/",
+        OrderPlacementConfirmationView.as_view(),
+        name="conversation-pending-action-confirm",
     ),
 ]

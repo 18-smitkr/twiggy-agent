@@ -11,7 +11,13 @@ from django.utils import timezone
 
 from conversations.models import Conversation, PendingAction
 from orders.models import Order
-from orders.services import CurrentCartSnapshot, OrderRuleViolation, build_order_preview
+from orders.services import (
+    CurrentCartSnapshot,
+    OrderRuleViolation,
+    build_order_preview,
+    create_order_confirmation,
+    place_confirmed_order,
+)
 
 
 _FINGERPRINT_PATTERN = re.compile(r"[0-9a-f]{64}")
@@ -203,6 +209,99 @@ def record_high_value_approval(
     if mismatch:
         raise PendingActionError("Cart changed after preview; pending action was invalidated.")
     return action
+
+
+def confirm_order_placement(
+    user: Any,
+    conversation: Conversation | int,
+    pending_action: PendingAction | int,
+) -> tuple[Order, PendingAction]:
+    """Atomically confirm and place a current, explicitly approved preview."""
+    _require_authenticated_user(user)
+    invalidated = False
+    order = None
+
+    with transaction.atomic():
+        owned_conversation = _lock_owned_conversation(user, conversation)
+        action = _lock_owned_action(user, owned_conversation, pending_action)
+        if action.action_type != PendingAction.ActionType.ORDER_PLACEMENT:
+            raise PendingActionError("Pending action is not an order placement.")
+        if action.status != PendingAction.Status.AWAITING_CONFIRMATION:
+            raise PendingActionError("Pending action is not awaiting confirmation.")
+        if action.expires_at <= timezone.now():
+            raise PendingActionError("Pending action has expired.")
+
+        try:
+            current_snapshot = build_order_preview(user)
+        except OrderRuleViolation:
+            current_snapshot = None
+
+        # The preview call may have waited for the user/cart locks long enough
+        # for this action to expire. Recheck only after those locks are held.
+        if action.expires_at <= timezone.now():
+            raise PendingActionError("Pending action has expired.")
+
+        if current_snapshot is None or (
+            current_snapshot.fingerprint != action.cart_fingerprint
+            or current_snapshot.subtotal != action.subtotal_snapshot
+            or current_snapshot.delivery_fee != action.delivery_fee_snapshot
+            or current_snapshot.total != action.total_snapshot
+        ):
+            action.status = PendingAction.Status.INVALIDATED
+            action.save(update_fields=("status", "updated_at"))
+            invalidated = True
+        else:
+            current_threshold_requires_approval = (
+                current_snapshot.total > settings.ORDER_HIGH_VALUE_THRESHOLD
+            )
+            approval_missing = (
+                (action.high_value_approval_required and action.high_value_approved_at is None)
+                or (current_threshold_requires_approval and action.high_value_approved_at is None)
+            )
+            if approval_missing:
+                # A changed threshold can turn a previously low-value preview
+                # into a high-value one. Require a fresh preview and approval.
+                action.status = PendingAction.Status.INVALIDATED
+                action.save(update_fields=("status", "updated_at"))
+                invalidated = True
+            else:
+                # Keep the final check adjacent to confirmation creation so a
+                # slow snapshot comparison cannot consume an expired action.
+                if action.expires_at <= timezone.now():
+                    raise PendingActionError("Pending action has expired.")
+                try:
+                    confirmation_id, _confirmation = create_order_confirmation(
+                        user,
+                        current_snapshot,
+                        high_value_approved=action.high_value_approved_at is not None,
+                    )
+                    order = place_confirmed_order(user, confirmation_id)
+                except OrderRuleViolation:
+                    # The outer transaction rolls back the internally-created
+                    # confirmation, any order writes, and any cart changes.
+                    raise PendingActionError(
+                        "Order placement could not be completed. Please review the preview."
+                    ) from None
+
+                action.status = PendingAction.Status.COMPLETED
+                action.result_order = order
+                action.completed_at = timezone.now()
+                action.save(
+                    update_fields=(
+                        "status",
+                        "result_order",
+                        "completed_at",
+                        "updated_at",
+                    )
+                )
+
+    if invalidated:
+        raise PendingActionError(
+            "The order preview changed or requires renewed approval. Please preview again."
+        )
+    if order is None:
+        raise PendingActionError("Order placement could not be completed.")
+    return order, action
 
 
 @transaction.atomic
