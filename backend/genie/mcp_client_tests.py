@@ -1,19 +1,24 @@
 import asyncio
-from contextlib import asynccontextmanager
+import json
+import threading
+from contextlib import asynccontextmanager, contextmanager
+from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from types import SimpleNamespace
 from unittest.mock import AsyncMock, patch
 
-from django.test import SimpleTestCase
+from django.test import SimpleTestCase, override_settings
 
 from genie.mcp_client import (
     ALLOWED_TOOL_NAMES,
     MCPAuthenticationError,
+    MCPConfigurationError,
     MCPClient,
     MCPConnectionError,
     MCPTool,
     MCPToolExecutionError,
     MCPToolValidationError,
     TOOL_ACCESS,
+    _validated_django_api_origin,
     _validate_arguments,
     to_gemini_declarations,
 )
@@ -25,7 +30,151 @@ def fake_tools():
     }) for name in sorted(ALLOWED_TOOL_NAMES)]
 
 
+@contextmanager
+def local_exchange_server(*, status=200, location=None, response_body=None):
+    class Handler(BaseHTTPRequestHandler):
+        def do_POST(self):
+            self.server.requests_seen.append((self.path, self.headers.get("Authorization")))
+            self.server.request_body = self.rfile.read(int(self.headers.get("Content-Length", "0")))
+            self.send_response(self.server.response_status)
+            if self.server.redirect_location is not None:
+                self.send_header("Location", self.server.redirect_location)
+            body = self.server.response_body
+            if self.server.response_status not in {301, 302, 303, 307, 308}:
+                self.send_header("Content-Type", "application/json")
+                self.send_header("Content-Length", str(len(body)))
+            self.end_headers()
+            if self.server.response_status not in {301, 302, 303, 307, 308}:
+                self.wfile.write(body)
+
+        def log_message(self, *_args):
+            return
+
+    server = ThreadingHTTPServer(("127.0.0.1", 0), Handler)
+    server.response_status = status
+    server.redirect_location = location
+    server.response_body = json.dumps(response_body or {"access": "synthetic-mcp-token"}).encode()
+    server.requests_seen = []
+    server.request_body = b""
+    worker = threading.Thread(target=server.serve_forever, daemon=True)
+    worker.start()
+    try:
+        yield f"http://127.0.0.1:{server.server_port}", server
+    finally:
+        server.shutdown()
+        server.server_close()
+        worker.join(timeout=2)
+
+
 class MCPClientTests(SimpleTestCase):
+    def test_application_token_is_exchanged_for_mcp_purpose_before_use(self):
+        with local_exchange_server() as (origin, server):
+            client = MCPClient()
+            with override_settings(DJANGO_API_BASE_URL=origin):
+                delegated = asyncio.run(
+                    client.get_delegated_token(application_token="synthetic-application-token")
+                )
+
+        self.assertEqual(delegated, "synthetic-mcp-token")
+        self.assertEqual(
+            server.requests_seen,
+            [("/api/auth/mcp-token/", "Bearer synthetic-application-token")],
+        )
+        self.assertEqual(server.request_body, b"{}")
+
+    def test_delegation_failures_are_safe(self):
+        client = MCPClient(timeout_seconds=0.5)
+        with override_settings(DJANGO_API_BASE_URL="http://127.0.0.1:1"):
+            with self.assertRaises(MCPAuthenticationError) as caught:
+                asyncio.run(
+                    client.get_delegated_token(application_token="synthetic-application-token")
+                )
+        self.assertEqual(str(caught.exception), "Could not obtain a restricted MCP credential.")
+        self.assertNotIn("synthetic-application-token", str(caught.exception))
+
+    def test_cross_origin_redirects_are_rejected_for_all_supported_status_codes(self):
+        for redirect_status in (301, 302, 303, 307, 308):
+            with self.subTest(status=redirect_status):
+                with local_exchange_server() as (destination_origin, destination):
+                    location = f"{destination_origin}/collect"
+                    with local_exchange_server(status=redirect_status, location=location) as (
+                        origin,
+                        issuer,
+                    ):
+                        client = MCPClient()
+                        with override_settings(DJANGO_API_BASE_URL=origin):
+                            with self.assertRaises(MCPAuthenticationError) as caught:
+                                asyncio.run(
+                                    client.get_delegated_token(
+                                        application_token="synthetic-sensitive-token"
+                                    )
+                                )
+
+                self.assertEqual(
+                    str(caught.exception), "Could not obtain a restricted MCP credential."
+                )
+                self.assertEqual(len(issuer.requests_seen), 1)
+                self.assertEqual(destination.requests_seen, [])
+                self.assertNotIn("synthetic-sensitive-token", repr(destination.requests_seen))
+                self.assertNotIn("synthetic-sensitive-token", str(caught.exception))
+
+    def test_same_origin_redirect_is_rejected_without_retry(self):
+        with local_exchange_server(status=302, location="/api/auth/mcp-token/") as (
+            origin,
+            issuer,
+        ):
+            with override_settings(DJANGO_API_BASE_URL=origin):
+                with self.assertRaises(MCPAuthenticationError):
+                    asyncio.run(
+                        MCPClient().get_delegated_token(
+                            application_token="synthetic-application-token"
+                        )
+                    )
+        self.assertEqual(len(issuer.requests_seen), 1)
+
+    def test_origin_policy_accepts_only_https_or_explicit_loopback_http(self):
+        for host in ("localhost", "127.0.0.1", "[::1]"):
+            with self.subTest(host=host):
+                self.assertEqual(_validated_django_api_origin(f"http://{host}:8000"), f"http://{host}:8000")
+
+        self.assertEqual(
+            _validated_django_api_origin("https://api.example.test:8443/"),
+            "https://api.example.test:8443",
+        )
+        self.assertEqual(
+            _validated_django_api_origin("https://127.0.0.1:8443"),
+            "https://127.0.0.1:8443",
+        )
+
+        for origin in (
+            "http://10.0.0.5:8000",
+            "http://192.168.1.10:8000",
+            "http://api.example.test",
+            "ftp://localhost:8000",
+            "file:///etc/passwd",
+            "https:///missing-host",
+            "https://user:password@api.example.test",
+            "https://api.example.test:invalid",
+            "https://api.example.test/api",
+            "https://api.example.test?query=1",
+            "https://api.example.test#fragment",
+        ):
+            with self.subTest(origin=origin):
+                with self.assertRaises(ValueError):
+                    _validated_django_api_origin(origin)
+
+    def test_invalid_origin_is_rejected_before_sending_application_token(self):
+        with override_settings(DJANGO_API_BASE_URL="http://10.0.0.8:8000"):
+            with patch("genie.mcp_client.build_opener") as build_opener:
+                with self.assertRaises(MCPConfigurationError) as caught:
+                    asyncio.run(
+                        MCPClient().get_delegated_token(
+                            application_token="synthetic-application-token"
+                        )
+                    )
+        build_opener.assert_not_called()
+        self.assertNotIn("synthetic-application-token", str(caught.exception))
+
     def test_allowlist_and_state_classification(self):
         self.assertEqual(len(ALLOWED_TOOL_NAMES), 8)
         self.assertEqual(TOOL_ACCESS["search_restaurants"], "read_only")

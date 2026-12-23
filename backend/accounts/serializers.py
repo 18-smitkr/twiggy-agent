@@ -4,8 +4,36 @@ from typing import Any
 from django.contrib.auth.password_validation import validate_password
 from django.core.exceptions import ValidationError as DjangoValidationError
 from rest_framework import serializers
+from rest_framework.exceptions import AuthenticationFailed
+from rest_framework_simplejwt.exceptions import TokenError
+from rest_framework_simplejwt.serializers import TokenObtainPairSerializer, TokenRefreshSerializer
+from rest_framework_simplejwt.tokens import RefreshToken
 
+from accounts.authentication import APPLICATION_PURPOSE, CREDENTIAL_PURPOSE_CLAIM
 from accounts.models import User
+
+
+class ApplicationTokenObtainPairSerializer(TokenObtainPairSerializer):
+    """Login issues a user credential explicitly scoped to application use."""
+
+    @classmethod
+    def get_token(cls, user):
+        token = super().get_token(user)
+        token[CREDENTIAL_PURPOSE_CLAIM] = APPLICATION_PURPOSE
+        return token
+
+
+class ApplicationTokenRefreshSerializer(TokenRefreshSerializer):
+    """Refresh application credentials without accepting MCP credentials."""
+
+    def validate(self, attrs):
+        try:
+            refresh = RefreshToken(attrs["refresh"])
+        except TokenError as exc:
+            raise AuthenticationFailed("Refresh credential is invalid.") from exc
+        if refresh.get(CREDENTIAL_PURPOSE_CLAIM) != APPLICATION_PURPOSE:
+            raise AuthenticationFailed("Refresh credential purpose is invalid.")
+        return super().validate(attrs)
 
 
 class UserRegistrationSerializer(serializers.ModelSerializer):
@@ -107,5 +135,43 @@ class EvaluationTokenRequestSerializer(serializers.Serializer):
             ):
                 raise serializers.ValidationError(
                     {"allergens": ["Expected a list of strings."]}
+                )
+        return super().to_internal_value(data)
+
+class LocalEvaluationProfileSerializer(EvaluationTokenRequestSerializer):
+    """Evaluation profile plus optional local delivery and contact details."""
+
+    first_name = serializers.CharField(max_length=150, required=False, allow_blank=True)
+    last_name = serializers.CharField(max_length=150, required=False, allow_blank=True)
+    phone_number = serializers.CharField(max_length=32, required=False, allow_blank=True)
+    address = serializers.CharField(required=False, allow_blank=True)
+    delivery_latitude = serializers.DecimalField(
+        max_digits=9, decimal_places=6, min_value=-90, max_value=90,
+        required=False, allow_null=True,
+    )
+    delivery_longitude = serializers.DecimalField(
+        max_digits=9, decimal_places=6, min_value=-180, max_value=180,
+        required=False, allow_null=True,
+    )
+
+    def validate(self, attrs: dict[str, Any]) -> dict[str, Any]:
+        latitude = attrs.get("delivery_latitude")
+        longitude = attrs.get("delivery_longitude")
+        if (latitude is None) != (longitude is None):
+            raise serializers.ValidationError({
+                "delivery_coordinates": "Provide both delivery_latitude and delivery_longitude, or clear both."
+            })
+        return attrs
+
+
+class EmptyCredentialRequestSerializer(serializers.Serializer):
+    """Reject caller-supplied fields on the MCP credential exchange endpoint."""
+
+    def to_internal_value(self, data: Any) -> dict[str, Any]:
+        if hasattr(data, "keys"):
+            unknown_fields = set(data.keys()) - set(self.fields)
+            if unknown_fields:
+                raise serializers.ValidationError(
+                    {field: ["Unknown field."] for field in sorted(unknown_fields)}
                 )
         return super().to_internal_value(data)

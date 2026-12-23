@@ -119,10 +119,11 @@ ORDER_STATUS_DURATIONS_SECONDS = {
 
 REST_FRAMEWORK = {
     "DEFAULT_AUTHENTICATION_CLASSES": [
-        "rest_framework_simplejwt.authentication.JWTAuthentication",
+        "accounts.authentication.PurposeJWTAuthentication",
     ],
     "DEFAULT_PERMISSION_CLASSES": [
         "rest_framework.permissions.IsAuthenticated",
+        "accounts.authentication.CredentialPurposePermission",
     ],
     "DEFAULT_FILTER_BACKENDS": [
         "django_filters.rest_framework.DjangoFilterBackend",
@@ -134,6 +135,19 @@ SIMPLE_JWT = {
     "REFRESH_TOKEN_LIFETIME": timedelta(days=1),
     "ROTATE_REFRESH_TOKENS": True,
 }
+
+MCP_ACCESS_TOKEN_LIFETIME_SECONDS = int(
+    os.environ.get("MCP_ACCESS_TOKEN_LIFETIME_SECONDS", "180")
+)
+LOCAL_EVALUATION_APP_CREDENTIALS_ENABLED = os.environ.get(
+    "LOCAL_EVALUATION_APP_CREDENTIALS_ENABLED", ""
+).lower() in {"1", "true", "yes"}
+LOCAL_EVALUATION_DATABASE_NAME = os.environ.get(
+    "LOCAL_EVALUATION_DATABASE_NAME", ""
+)
+DJANGO_API_BASE_URL = os.environ.get(
+    "DJANGO_API_BASE_URL", "http://127.0.0.1:8000"
+).strip().rstrip("/")
 
 GEMINI_API_KEY = os.environ.get('GEMINI_API_KEY', '').strip()
 GEMINI_MODEL = os.environ.get("GEMINI_MODEL", "gemini-helium").strip() or "gemini-helium"

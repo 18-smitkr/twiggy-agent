@@ -28,9 +28,9 @@ The Streamable HTTP endpoint is `http://127.0.0.1:8001/mcp`.
 
 Copy `.env.example` to `.env`. Set `DJANGO_API_BASE_URL` to the Django API origin. `MCP_PUBLIC_URL` identifies the local MCP service. `MCP_HTTP_TIMEOUT_SECONDS` controls outbound HTTP timeouts. Django SimpleJWT is used as a manually supplied bearer token; the MCP server does not advertise an OAuth authorization server or use OAuth discovery.
 
-Clients send `Authorization: Bearer <Django SimpleJWT access token>` to every MCP request. The MCP token verifier presents that same token to Django's `GET /api/profile/`; Django validates expiry and the active account. Only after Django returns HTTP 200 does the MCP server read the validated token's SimpleJWT `user_id` claim to set `AccessToken.subject`. Tool handlers use `get_access_token()` and forward the unchanged token to Django. No JWT secret is copied to this service and no user ID is accepted from tool arguments. Django remains the authorization and business-rule authority.
+Clients send `Authorization: Bearer <MCP-purpose access token>` to every MCP request. The verifier presents the token to Django's `GET /api/profile/`, then accepts it only when its signed `credential_purpose` claim is `mcp`. Tool handlers forward this restricted credential to Django. Application-purpose tokens are rejected by the MCP server. No JWT secret is copied to this service and no user ID is accepted from tool arguments. Django remains the authorization and business-rule authority.
 
-To get a token for local evaluation, use the existing backend evaluation-token endpoint (`POST http://127.0.0.1:8000/api/eval/token/`) with its expected request body. The endpoint creates an evaluation user; use the returned token as the Bearer token in an MCP client. A regular Django-issued access token also works.
+For local evaluation and MCP Inspector, use the backend evaluation-token endpoint (`POST http://127.0.0.1:8000/api/eval/token/`) with its expected request body. It creates an evaluation user and returns a restricted MCP-purpose token. Regular application access tokens are no longer accepted by MCP. The application can exchange its own application token at `POST /api/auth/mcp-token/`; this returns a short-lived MCP-only `access` token and no refresh token.
 
 ## Tools
 
@@ -40,12 +40,12 @@ To get a token for local evaluation, use the existing backend evaluation-token e
 | `get_menu` | `GET /api/restaurants/{restaurant_id}/menu/` with is_veg, is_jain_friendly, cuisine, max_price, spice_level |
 | `add_to_cart` | `POST /api/cart/items/` with dish_id and quantity |
 | `view_cart` | `GET /api/cart/` |
-| `preview_order` | `POST /api/orders/preview/` with approve_high_value and preview_fingerprint |
-| `place_order` | `POST /api/orders/place/` with Django-issued confirmation_id |
+| `preview_order` | `POST /api/orders/preview/` with approve_high_value and preview_fingerprint (Django currently denies MCP credentials) |
+| `place_order` | `POST /api/orders/place/` with Django-issued confirmation_id (Django currently denies MCP credentials) |
 | `track_order` | `GET /api/orders/{order_id}/track/` |
 | `cancel_order` | `POST /api/orders/{order_id}/cancel/` |
 
-Order confirmation, ownership, price checks, availability, and cancellation rules remain enforced by Django. For a high-value preview, pass the first preview's fingerprint with `approve_high_value=true` only after the user approves the unchanged preview.
+The eight tool names and argument schemas remain available for compatibility. Restricted MCP credentials can browse restaurants and menus, use authorized cart operations, track owned orders, and validate identity. Django rejects MCP credentials on order preview, placement, cancellation, and conversation approval/confirmation routes until the trusted execution grant phase is implemented. Application order-confirmation workflows continue through the authenticated conversation endpoints.
 
 ## MCP Inspector
 
@@ -59,7 +59,7 @@ In the UI, choose **Streamable HTTP**, enter `http://127.0.0.1:8001/mcp`, and se
 
 ## Tests
 
-From this directory, run `python -m pytest -v`. Tests exercise the actual MCP ASGI HTTP endpoint and auth middleware; Django is mocked only at the HTTP boundary. They verify the eight-tool contract, missing/invalid token rejection, validated identity and token forwarding, user isolation, and order approval forwarding.
+From this directory, run `python -m pytest -v`. Tests exercise the actual MCP ASGI HTTP endpoint and auth middleware; Django is mocked only at the HTTP boundary. They verify the eight-tool contract, missing/invalid or application-purpose token rejection, validated identity and restricted-token forwarding, and user isolation. Django API tests enforce the endpoint allowlist and consequential-operation denial.
 
 ## Limits
 

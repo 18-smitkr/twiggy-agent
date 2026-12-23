@@ -7,7 +7,7 @@ def register_order_tools(server: Any, request: Callable[..., Awaitable[Any]]) ->
         approve_high_value: bool = False,
         preview_fingerprint: str | None = None,
     ) -> Any:
-        """Preview the cart and participate in the backend high-value approval flow."""
+        """Request an order preview; Django currently blocks MCP order approval."""
         body: dict[str, Any] = {"approve_high_value": approve_high_value}
         if preview_fingerprint is not None:
             body["preview_fingerprint"] = preview_fingerprint
@@ -15,7 +15,7 @@ def register_order_tools(server: Any, request: Callable[..., Awaitable[Any]]) ->
 
     @server.tool()
     async def place_order(confirmation_id: str) -> Any:
-        """Place the order using a confirmation ID issued by Django."""
+        """Request placement; Django requires application confirmation authority."""
         return await request("POST", "/api/orders/place/", body={"confirmation_id": confirmation_id})
 
     @server.tool()
@@ -25,5 +25,5 @@ def register_order_tools(server: Any, request: Callable[..., Awaitable[Any]]) ->
 
     @server.tool()
     async def cancel_order(order_id: int) -> Any:
-        """Request cancellation subject to Django's order rules."""
+        """Request cancellation; Django requires application confirmation authority."""
         return await request("POST", f"/api/orders/{order_id}/cancel/")

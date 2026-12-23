@@ -7,8 +7,8 @@ import pytest
 from auth import DjangoTokenVerifier
 
 
-def token(user_id: int) -> str:
-    payload = base64.urlsafe_b64encode(json.dumps({"user_id": user_id, "exp": 4_000_000_000}).encode()).decode().rstrip("=")
+def token(user_id: int, purpose: str = "mcp") -> str:
+    payload = base64.urlsafe_b64encode(json.dumps({"user_id": user_id, "exp": 4_000_000_000, "credential_purpose": purpose}).encode()).decode().rstrip("=")
     return f"header.{payload}.signature"
 
 
@@ -36,4 +36,16 @@ async def test_verifier_rejects_backend_rejection_and_malformed_claims():
     verifier = DjangoTokenVerifier("http://django", client=client)
     assert await verifier.verify_token("not-a-jwt") is None
     assert await verifier.verify_token("a.eyJ1c2VyX2lkIjozfQ.c") is None
+    await client.aclose()
+
+
+@pytest.mark.asyncio
+async def test_verifier_rejects_application_purpose_even_after_django_validation():
+    client = httpx.AsyncClient(
+        transport=httpx.MockTransport(lambda request: httpx.Response(200)),
+        base_url="http://django",
+    )
+    verifier = DjangoTokenVerifier("http://django", client=client)
+    assert await verifier.verify_token(token(41, purpose="application")) is None
+    assert await verifier.verify_token(token(41, purpose="unknown")) is None
     await client.aclose()

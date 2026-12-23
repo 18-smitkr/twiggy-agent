@@ -3,10 +3,14 @@
 from __future__ import annotations
 
 import asyncio
+import json
 import os
 from contextlib import asynccontextmanager
+from urllib.error import HTTPError, URLError
 from dataclasses import dataclass
 from typing import Any, AsyncIterator
+from urllib.parse import urlsplit
+from urllib.request import HTTPRedirectHandler, Request, build_opener
 
 from django.conf import settings
 
@@ -52,6 +56,60 @@ class MCPToolValidationError(MCPClientError):
     pass
 
 
+class _RejectRedirectHandler(HTTPRedirectHandler):
+    """Reject every redirect instead of forwarding bearer headers elsewhere."""
+
+    @staticmethod
+    def _reject(request, response, code, message, headers):
+        raise HTTPError(
+            request.full_url,
+            code,
+            "Credential-exchange redirects are not accepted.",
+            headers,
+            response,
+        )
+
+    http_error_301 = _reject
+    http_error_302 = _reject
+    http_error_303 = _reject
+    http_error_307 = _reject
+    http_error_308 = _reject
+
+
+def _validated_django_api_origin(value: str) -> str:
+    """Accept HTTPS origins, or HTTP for the three explicit loopback names."""
+    if not isinstance(value, str) or not value.strip():
+        raise ValueError("Invalid Django API origin.")
+    origin = value.strip()
+    try:
+        parsed = urlsplit(origin)
+        hostname = parsed.hostname
+        _port = parsed.port
+    except ValueError as exc:
+        raise ValueError("Invalid Django API origin.") from exc
+
+    if (
+        parsed.scheme.lower() not in {"http", "https"}
+        or not parsed.netloc
+        or not hostname
+        or parsed.username is not None
+        or parsed.password is not None
+        or parsed.path not in {"", "/"}
+        or parsed.query
+        or parsed.fragment
+        or "?" in origin
+        or "#" in origin
+        or parsed.netloc.endswith(":")
+        or any(character.isspace() for character in hostname)
+    ):
+        raise ValueError("Invalid Django API origin.")
+
+    scheme = parsed.scheme.lower()
+    if scheme == "http" and hostname.lower() not in {"localhost", "127.0.0.1", "::1"}:
+        raise ValueError("HTTP is allowed only for supported loopback origins.")
+    return f"{scheme}://{parsed.netloc}"
+
+
 @dataclass(frozen=True)
 class MCPTool:
     name: str
@@ -68,7 +126,7 @@ def _server_url() -> str:
 
 def _validate_token(user_token: str) -> None:
     if not isinstance(user_token, str) or not user_token.strip() or any(c.isspace() for c in user_token):
-        raise MCPAuthenticationError("A valid user bearer token is required for MCP access.")
+        raise MCPAuthenticationError("A valid bearer credential is required for MCP access.")
 
 
 def _normalize_tool(tool: Any) -> MCPTool:
@@ -109,6 +167,49 @@ class MCPClient:
         if not self.server_url:
             raise MCPConfigurationError("MCP server URL is not configured.")
         self.timeout_seconds = timeout_seconds
+
+    async def get_delegated_token(self, *, application_token: str) -> str:
+        """Exchange an application token for a short-lived MCP-only token."""
+        _validate_token(application_token)
+        try:
+            issuer_url = _validated_django_api_origin(
+                getattr(settings, "DJANGO_API_BASE_URL", "http://127.0.0.1:8000")
+            )
+        except ValueError:
+            raise MCPConfigurationError(
+                "The Django credential issuer origin is invalid or insecure."
+            ) from None
+
+        def exchange() -> str:
+            request = Request(
+                f"{issuer_url}/api/auth/mcp-token/",
+                data=b"{}",
+                headers={
+                    "Authorization": f"Bearer {application_token}",
+                    "Content-Type": "application/json",
+                    "Accept": "application/json",
+                },
+                method="POST",
+            )
+            try:
+                opener = build_opener(_RejectRedirectHandler())
+                with opener.open(request, timeout=min(self.timeout_seconds, 10.0)) as response:
+                    payload = json.loads(response.read())
+            except HTTPError as exc:
+                exc.close()
+                raise MCPAuthenticationError(
+                    "Could not obtain a restricted MCP credential."
+                ) from None
+            except (URLError, TimeoutError, ValueError, OSError):
+                raise MCPAuthenticationError(
+                    "Could not obtain a restricted MCP credential."
+                ) from None
+            token = payload.get("access") if isinstance(payload, dict) else None
+            if not isinstance(token, str) or not token.strip() or any(c.isspace() for c in token):
+                raise MCPAuthenticationError("Django returned an invalid MCP credential.")
+            return token
+
+        return await asyncio.to_thread(exchange)
 
     @asynccontextmanager
     async def _session(self, user_token: str) -> AsyncIterator[Any]:

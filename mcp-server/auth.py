@@ -5,6 +5,8 @@ from typing import Any
 import httpx
 from mcp.server.auth.provider import AccessToken, TokenVerifier
 
+MCP_CREDENTIAL_PURPOSE = "mcp"
+
 
 def _decode_validated_claims(token: str) -> dict[str, Any] | None:
     """Read claims only after Django has accepted the token; never verify JWTs here."""
@@ -52,7 +54,7 @@ class DjangoTokenVerifier(TokenVerifier):
             return None
 
         claims = _decode_validated_claims(token)
-        if claims is None:
+        if claims is None or claims.get("credential_purpose") != MCP_CREDENTIAL_PURPOSE:
             return None
         raw_user_id = claims.get("user_id")
         try:

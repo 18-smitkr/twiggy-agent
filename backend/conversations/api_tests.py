@@ -36,9 +36,45 @@ def make_user(username: str):
 
 def authenticated_client(user):
     client = APIClient()
-    token = str(AccessToken.for_user(user))
+    access = AccessToken.for_user(user)
+    access["credential_purpose"] = "application"
+    token = str(access)
     client.credentials(HTTP_AUTHORIZATION=f"Bearer {token}")
     return client, token
+
+
+@pytest.mark.django_db
+def test_mcp_credentials_are_rejected_by_conversation_approval_and_confirmation_routes():
+    owner = make_user("mcp-conversation-owner")
+    conversation = Conversation.objects.create(user=owner, title="Order")
+    mcp_token = AccessToken.for_user(owner)
+    mcp_token["credential_purpose"] = "mcp"
+    client = APIClient()
+    client.credentials(HTTP_AUTHORIZATION=f"Bearer {mcp_token}")
+
+    paths = [
+        ("post", f"/api/conversations/{conversation.pk}/order-previews/", {}),
+        (
+            "post",
+            f"/api/conversations/{conversation.pk}/pending-actions/99/approve-high-value/",
+            {},
+        ),
+        ("post", f"/api/conversations/{conversation.pk}/pending-actions/99/confirm/", {}),
+        (
+            "post",
+            f"/api/conversations/{conversation.pk}/orders/99/cancellation-previews/",
+            {},
+        ),
+        (
+            "post",
+            f"/api/conversations/{conversation.pk}/pending-actions/99/confirm-cancellation/",
+            {},
+        ),
+        ("post", f"/api/conversations/{conversation.pk}/messages/", {"content": "cancel it"}),
+    ]
+    for method, path, body in paths:
+        assert getattr(client, method)(path, body, format="json").status_code == 403
+    assert PendingAction.objects.count() == 0
 
 
 def add_cart_item(user, *, price=Decimal("25.00"), available=True):

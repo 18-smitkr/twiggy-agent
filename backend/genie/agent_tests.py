@@ -51,6 +51,7 @@ class GenieAgentTests(SimpleTestCase):
             interactions=SimpleNamespace(create=Mock(side_effect=responses))
         )
         mcp = SimpleNamespace(
+            get_delegated_token=AsyncMock(return_value="restricted-mcp-token"),
             discover_tools=AsyncMock(return_value=[SimpleNamespace(name=name) for name in {
                 "search_restaurants", "get_menu", "add_to_cart", "view_cart",
                 "preview_order", "place_order", "track_order", "cancel_order",
@@ -66,6 +67,8 @@ class GenieAgentTests(SimpleTestCase):
     def run_mocked(self, responses, *, mcp=None, declarations=None, **kwargs):
         gemini, default_mcp, default_declarations = self.setup_mocks(responses)
         mcp = mcp or default_mcp
+        if not hasattr(mcp, "get_delegated_token"):
+            mcp.get_delegated_token = AsyncMock(return_value="restricted-mcp-token")
         declarations = declarations or default_declarations
         with patch("genie.agent.get_client", return_value=gemini), patch(
             "genie.agent.to_gemini_declarations", new=AsyncMock(return_value=declarations)
@@ -170,7 +173,7 @@ class GenieAgentTests(SimpleTestCase):
         ])
         self.assertEqual(result, "Your cart is empty.")
         mcp.call_tool.assert_awaited_once_with(
-            tool_name="view_cart", arguments={}, user_token="private-jwt"
+            tool_name="view_cart", arguments={}, user_token="restricted-mcp-token"
         )
         followup = gemini.interactions.create.call_args_list[1].kwargs
         self.assertEqual(followup["previous_interaction_id"], "interaction-1")
@@ -200,8 +203,10 @@ class GenieAgentTests(SimpleTestCase):
             interaction(calls=[call()]), interaction(output="Done")
         ])
         self.assertEqual(result, "Done")
-        self.assertEqual(mcp.call_tool.await_args.kwargs["user_token"], "private-jwt")
+        self.assertEqual(mcp.call_tool.await_args.kwargs["user_token"], "restricted-mcp-token")
+        mcp.get_delegated_token.assert_awaited_once_with(application_token="private-jwt")
         self.assertNotIn("private-jwt", repr(gemini.interactions.create.call_args_list))
+        self.assertNotIn("restricted-mcp-token", repr(gemini.interactions.create.call_args_list))
 
     def test_unknown_tool_rejected(self):
         with self.assertRaisesMessage(GenieAgentError, "unknown commerce tool"):
@@ -243,6 +248,7 @@ class GenieAgentTests(SimpleTestCase):
             create=Mock(side_effect=RuntimeError("request contained private-jwt"))
         ))
         mcp = SimpleNamespace(discover_tools=AsyncMock(return_value=[SimpleNamespace(name="view_cart")]))
+        mcp.get_delegated_token = AsyncMock(return_value="restricted-mcp-token")
         with patch("genie.agent.get_client", return_value=gemini), patch(
             "genie.agent.to_gemini_declarations", new=AsyncMock(return_value=[])
         ), self.assertRaises(GenieAgentError) as caught:
@@ -280,7 +286,7 @@ class GenieAgentTests(SimpleTestCase):
         ], mcp=mcp, authorized_actions={"place_order": args})
         self.assertEqual(result, "Order placed.")
         mcp.call_tool.assert_awaited_once_with(
-            tool_name="place_order", arguments=args, user_token="private-jwt"
+            tool_name="place_order", arguments=args, user_token="restricted-mcp-token"
         )
 
     def test_mismatched_consequential_authorization_is_blocked(self):

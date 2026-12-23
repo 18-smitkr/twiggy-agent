@@ -9,6 +9,7 @@ from rest_framework.request import Request
 from rest_framework.response import Response
 from rest_framework.views import APIView
 
+from accounts.authentication import CredentialPurposePermission
 from genie.agent import MAX_HISTORY_MESSAGES, AgentOutcome, run_agent
 
 from conversations.models import Conversation, Message, PendingAction
@@ -52,7 +53,7 @@ def _create_preview(user, conversation):
 
 
 class ConversationOrderPreviewView(APIView):
-    permission_classes = [IsAuthenticated]
+    permission_classes = [IsAuthenticated, CredentialPurposePermission]
 
     def post(self, request: Request, conversation_id: int) -> Response:
         conversation = get_object_or_404(
@@ -81,7 +82,7 @@ class ConversationOrderPreviewView(APIView):
 
 
 class HighValueApprovalView(APIView):
-    permission_classes = [IsAuthenticated]
+    permission_classes = [IsAuthenticated, CredentialPurposePermission]
 
     def post(
         self,
@@ -132,7 +133,7 @@ class HighValueApprovalView(APIView):
 
 
 class OrderPlacementConfirmationView(APIView):
-    permission_classes = [IsAuthenticated]
+    permission_classes = [IsAuthenticated, CredentialPurposePermission]
 
     def post(
         self,
@@ -183,7 +184,7 @@ class OrderPlacementConfirmationView(APIView):
 
 
 class OrderCancellationPreviewView(APIView):
-    permission_classes = [IsAuthenticated]
+    permission_classes = [IsAuthenticated, CredentialPurposePermission]
 
     def post(
         self,
@@ -224,7 +225,7 @@ class OrderCancellationPreviewView(APIView):
 
 
 class OrderCancellationConfirmationView(APIView):
-    permission_classes = [IsAuthenticated]
+    permission_classes = [IsAuthenticated, CredentialPurposePermission]
 
     def post(
         self,
@@ -270,7 +271,7 @@ class OrderCancellationConfirmationView(APIView):
 
 
 class ConversationListCreateView(generics.ListCreateAPIView):
-    permission_classes = [IsAuthenticated]
+    permission_classes = [IsAuthenticated, CredentialPurposePermission]
     serializer_class = ConversationSerializer
 
     def get_queryset(self):
@@ -291,7 +292,7 @@ class ConversationListCreateView(generics.ListCreateAPIView):
 
 
 class ConversationDetailView(generics.RetrieveAPIView):
-    permission_classes = [IsAuthenticated]
+    permission_classes = [IsAuthenticated, CredentialPurposePermission]
     serializer_class = ConversationSerializer
     lookup_url_kwarg = "conversation_id"
 
@@ -300,7 +301,7 @@ class ConversationDetailView(generics.RetrieveAPIView):
 
 
 class ConversationMessagesView(APIView):
-    permission_classes = [IsAuthenticated]
+    permission_classes = [IsAuthenticated, CredentialPurposePermission]
 
     def get_conversation(self, request: Request, conversation_id: int) -> Conversation:
         return get_object_or_404(

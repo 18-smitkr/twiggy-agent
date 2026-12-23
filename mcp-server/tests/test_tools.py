@@ -13,8 +13,8 @@ from commerce_client import CommerceAPIError, DjangoCommerceClient
 TEST_DJANGO_SIGNING_KEY = "test-only-simplejwt-signing-key-not-a-production-secret"
 
 
-def jwt(user_id: int) -> str:
-    payload = base64.urlsafe_b64encode(json.dumps({"user_id": user_id, "exp": 4_000_000_000}).encode()).decode().rstrip("=")
+def jwt(user_id: int, purpose: str = "mcp") -> str:
+    payload = base64.urlsafe_b64encode(json.dumps({"user_id": user_id, "exp": 4_000_000_000, "credential_purpose": purpose}).encode()).decode().rstrip("=")
     return f"header.{payload}.signature"
 
 
@@ -31,19 +31,11 @@ async def test_exact_eight_tools_and_request_forwarding():
         requests.append((request.method, request.url.path, request.headers.get("authorization"), body))
         if request.url.path.endswith("/menu/"):
             return httpx.Response(200, json=[{"id": 5, "external_id": "D0005", "restaurant": "R001"}])
-        if request.url.path == "/api/orders/preview/":
-            return httpx.Response(200, json={
-                "approval_required": False,
-                "confirmation_id": "confirmation-token",
-                "preview": {
-                    "restaurant": {"id": 1, "external_id": "R001", "name": "Kitchen"},
-                    "delivery_address": "Known address",
-                    "delivery_location": {"latitude": "12.0", "longitude": "77.0"},
-                    "estimated_delivery_minutes": 21,
-                    "items": [{"dish_id": 5, "dish_external_id": "D0005"}],
-                    "subtotal": "343.00", "delivery_fee": "0.00", "total": "343.00",
-                },
-            })
+        if request.url.path in {
+            "/api/orders/preview/",
+            "/api/orders/place/",
+        } or request.url.path.endswith("/cancel/"):
+            return httpx.Response(403, json={"detail": "This credential cannot access the requested operation."})
         return httpx.Response(200, json={"ok": True})
 
     app = create_app(
@@ -101,9 +93,8 @@ async def test_exact_eight_tools_and_request_forwarding():
         })
         assert call.status_code == 200, call.text
         assert requests[-1] == ("POST", "/api/orders/preview/", f"Bearer {jwt(5)}", {"approve_high_value": True, "preview_fingerprint": "fingerprint-1"})
-        assert "estimated_delivery_minutes" in call.text
-        assert "delivery_address" in call.text
-        assert "R001" in call.text and "D0005" in call.text
+        assert "backend_rejected_request" in call.text
+        assert "confirmation-token" not in call.text
 
         place = await client.post("/mcp", headers=headers, json={
             "jsonrpc": "2.0", "id": 31, "method": "tools/call",
@@ -111,6 +102,15 @@ async def test_exact_eight_tools_and_request_forwarding():
         })
         assert place.status_code == 200
         assert requests[-1] == ("POST", "/api/orders/place/", f"Bearer {jwt(5)}", {"confirmation_id": "confirmed-by-django"})
+        assert "backend_rejected_request" in place.text
+
+        cancel = await client.post("/mcp", headers=headers, json={
+            "jsonrpc": "2.0", "id": 32, "method": "tools/call",
+            "params": {"name": "cancel_order", "arguments": {"order_id": 12}},
+        })
+        assert cancel.status_code == 200
+        assert requests[-1] == ("POST", "/api/orders/12/cancel/", f"Bearer {jwt(5)}", None)
+        assert "backend_rejected_request" in cancel.text
 
         # Same MCP service, second authenticated request, separate user's token forwarded unchanged.
         init2 = await client.post("/mcp", headers={"Authorization": f"Bearer {jwt(6)}", "Accept": "application/json, text/event-stream"}, json={
@@ -143,6 +143,29 @@ async def test_http_endpoint_rejects_missing_and_invalid_bearer():
 
 
 @pytest.mark.asyncio
+async def test_mcp_server_rejects_valid_application_credential():
+    async def backend(request: httpx.Request) -> httpx.Response:
+        return httpx.Response(200, json={"username": "user"})
+
+    app = create_app(
+        django_api_base_url="http://django",
+        verifier_client=httpx.AsyncClient(transport=httpx.MockTransport(backend), base_url="http://django"),
+        commerce_client=httpx.AsyncClient(transport=httpx.MockTransport(backend), base_url="http://django"),
+    )
+    async with app.router.lifespan_context(app):
+        async with httpx.AsyncClient(transport=httpx.ASGITransport(app=app), base_url="http://mcp") as client:
+            response = await client.post(
+                "/mcp",
+                headers={"Authorization": f"Bearer {jwt(10, purpose='application')}", "Accept": "application/json, text/event-stream"},
+                json={
+                    "jsonrpc": "2.0", "id": 1, "method": "initialize",
+                    "params": {"protocolVersion": "2025-06-18", "capabilities": {}, "clientInfo": {"name": "test", "version": "1"}},
+                },
+            )
+            assert response.status_code == 401
+
+
+@pytest.mark.asyncio
 async def test_backend_http_errors_become_safe_structured_errors():
     client = httpx.AsyncClient(
         transport=httpx.MockTransport(lambda request: httpx.Response(400, json={"quantity": ["Must be positive."]})),
@@ -162,7 +185,12 @@ async def test_backend_http_errors_become_safe_structured_errors():
 @pytest.mark.asyncio
 async def test_valid_django_simplejwt_is_received_validated_and_forwarded():
     token = pyjwt.encode(
-        {"user_id": 42, "token_type": "access", "exp": int(time.time()) + 3600},
+        {
+            "user_id": 42,
+            "token_type": "access",
+            "credential_purpose": "mcp",
+            "exp": int(time.time()) + 3600,
+        },
         TEST_DJANGO_SIGNING_KEY,
         algorithm="HS256",
     )
@@ -184,7 +212,11 @@ async def test_valid_django_simplejwt_is_received_validated_and_forwarded():
                 )
             except pyjwt.InvalidTokenError:
                 return httpx.Response(401)
-            if claims.get("token_type") != "access" or not claims.get("user_id"):
+            if (
+                claims.get("token_type") != "access"
+                or claims.get("credential_purpose") != "mcp"
+                or not claims.get("user_id")
+            ):
                 return httpx.Response(401)
             validated_users.append(int(claims["user_id"]))
             return httpx.Response(200, json={"username": "existing-user"})

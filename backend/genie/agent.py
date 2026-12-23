@@ -146,7 +146,8 @@ async def run_agent(
     mcp = mcp_client or MCPClient()
     authorization = authorized_actions if isinstance(authorized_actions, Mapping) else {}
     try:
-        discovered = await mcp.discover_tools(user_token=user_token)
+        mcp_token = await mcp.get_delegated_token(application_token=user_token)
+        discovered = await mcp.discover_tools(user_token=mcp_token)
         discovered_names = {getattr(tool, "name", None) for tool in discovered}
         declarations = await to_gemini_declarations(discovered)
         tools = _gemini_interaction_tools(declarations)
@@ -246,7 +247,7 @@ async def run_agent(
                 result = await mcp.call_tool(
                     tool_name=name,
                     arguments=arguments,
-                    user_token=user_token,
+                    user_token=mcp_token,
                 )
                 result_payload = result
             except MCPClientError:
