@@ -28,6 +28,7 @@ INSTALLED_APPS = [
     "cart",
     "orders",
     "genie",
+    "conversations.apps.ConversationsConfig",
 ]
 
 MIDDLEWARE = [

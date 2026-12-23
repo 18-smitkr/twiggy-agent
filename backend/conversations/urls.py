@@ -1,0 +1,34 @@
+from django.urls import path
+
+from conversations.views import (
+    ConversationDetailView,
+    ConversationListCreateView,
+    ConversationMessagesView,
+    ConversationOrderPreviewView,
+    HighValueApprovalView,
+)
+
+
+urlpatterns = [
+    path("conversations/", ConversationListCreateView.as_view(), name="conversation-list"),
+    path(
+        "conversations/<int:conversation_id>/",
+        ConversationDetailView.as_view(),
+        name="conversation-detail",
+    ),
+    path(
+        "conversations/<int:conversation_id>/messages/",
+        ConversationMessagesView.as_view(),
+        name="conversation-messages",
+    ),
+    path(
+        "conversations/<int:conversation_id>/order-previews/",
+        ConversationOrderPreviewView.as_view(),
+        name="conversation-order-previews",
+    ),
+    path(
+        "conversations/<int:conversation_id>/pending-actions/<int:action_id>/approve-high-value/",
+        HighValueApprovalView.as_view(),
+        name="conversation-pending-action-approve-high-value",
+    ),
+]

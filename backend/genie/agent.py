@@ -4,7 +4,8 @@ from __future__ import annotations
 
 import asyncio
 import json
-from collections.abc import Mapping
+from collections.abc import Mapping, Sequence
+from dataclasses import dataclass
 from typing import Any
 
 from django.conf import settings
@@ -20,6 +21,7 @@ from genie.mcp_client import (
 
 
 MAX_TOOL_CALLING_ROUNDS = 5
+MAX_HISTORY_MESSAGES = 12
 CONSEQUENTIAL_TOOLS = frozenset(
     name for name, access in TOOL_ACCESS.items() if access == "consequential"
 )
@@ -30,6 +32,14 @@ CONFIRMATION_REQUIRED = (
 
 class GenieAgentError(RuntimeError):
     """Safe error raised when Genie cannot complete an orchestration turn."""
+
+
+@dataclass(frozen=True)
+class AgentOutcome:
+    """Application-facing result with no tool arguments or tool results."""
+
+    response: str | None
+    blocked_action: str | None
 
 
 def _value(obj: Any, key: str, default: Any = None) -> Any:
@@ -105,13 +115,20 @@ async def run_agent(
     message: str,
     *,
     user_token: str,
+    history: Sequence[Mapping[str, str]] | None = None,
     mcp_client: MCPClient | None = None,
     authorized_actions: Mapping[
         str, Mapping[str, Any] | list[Mapping[str, Any]]
     ] | None = None,
     max_tool_rounds: int = MAX_TOOL_CALLING_ROUNDS,
-) -> str:
+    return_outcome: bool = False,
+) -> str | AgentOutcome:
     """Run a single user turn and return Gemini's final text response.
+
+    When ``return_outcome`` is false (the default), this returns the original
+    response string and confirmation-required string. Structured callers get
+    an ``AgentOutcome`` containing either response text or only a blocked
+    consequential tool name.
 
     ``authorized_actions`` is trusted input from the application layer. For
     consequential calls it maps a tool name to exact argument grants approved
@@ -140,12 +157,32 @@ async def run_agent(
     except Exception:
         raise GenieAgentError("Genie could not prepare the commerce tools.") from None
 
-    # The JWT is intentionally absent: only the message and tool declarations
-    # are sent to Gemini. The token is passed exclusively to MCPClient methods.
+    # The JWT is intentionally absent: only conversation text and tool
+    # declarations are sent to Gemini. The token is passed exclusively to
+    # MCPClient methods.
     gemini = get_client()
     model = getattr(settings, "GEMINI_MODEL", "gemini-helium")
+    if history:
+        input_steps = []
+        for turn in history[-MAX_HISTORY_MESSAGES:]:
+            role = turn.get("role")
+            content = turn.get("content")
+            if role not in {"user", "assistant"} or not isinstance(content, str):
+                raise GenieAgentError("Conversation history is invalid.")
+            input_steps.append({
+                "type": "user_input" if role == "user" else "model_output",
+                "content": [{"type": "text", "text": content}],
+            })
+        input_steps.append({
+            "type": "user_input",
+            "content": [{"type": "text", "text": message.strip()}],
+        })
+        interaction_input: str | list[dict[str, Any]] = input_steps
+    else:
+        # Preserve the original request shape for existing callers.
+        interaction_input = message.strip()
     interaction = await _create_interaction(
-        gemini, model=model, input=message.strip(), tools=tools
+        gemini, model=model, input=interaction_input, tools=tools
     )
     tool_rounds = 0
 
@@ -168,7 +205,10 @@ async def run_agent(
             output = _value(interaction, "output_text")
             if not isinstance(output, str) or not output.strip():
                 raise GenieAgentError("Gemini returned an empty response.")
-            return output.strip()
+            response = output.strip()
+            if return_outcome:
+                return AgentOutcome(response=response, blocked_action=None)
+            return response
 
         if tool_rounds >= max_tool_rounds:
             raise GenieAgentError(
@@ -193,6 +233,8 @@ async def run_agent(
             if name in CONSEQUENTIAL_TOOLS:
                 grant_index = _validate_authorization(name, arguments, available_authorizations)
                 if grant_index is None:
+                    if return_outcome:
+                        return AgentOutcome(response=None, blocked_action=name)
                     return CONFIRMATION_REQUIRED
                 available_authorizations[name].pop(grant_index)
             normalized_calls.append((name, arguments, call_id))

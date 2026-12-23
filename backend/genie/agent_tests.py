@@ -6,7 +6,7 @@ from unittest.mock import AsyncMock, Mock, patch
 from django.test import SimpleTestCase, override_settings
 from google.genai import interactions, types
 
-from genie.agent import GenieAgentError, _gemini_interaction_tools, run_agent
+from genie.agent import AgentOutcome, GenieAgentError, _gemini_interaction_tools, run_agent
 from genie.mcp_client import MCPClientError
 
 
@@ -80,8 +80,88 @@ class GenieAgentTests(SimpleTestCase):
         self.assertEqual(result, "Hello there")
         mcp.call_tool.assert_not_awaited()
         kwargs = gemini.interactions.create.call_args.kwargs
+        self.assertEqual(kwargs["input"], "Please help")
         self.assertNotIn("private-jwt", repr(kwargs))
         self.assertEqual(kwargs["tools"][0]["type"], "function")
+
+    def test_structured_mode_returns_normal_response(self):
+        result, _gemini, _mcp = self.run_mocked(
+            [interaction(output="Hello there")], return_outcome=True
+        )
+
+        self.assertEqual(result, AgentOutcome(response="Hello there", blocked_action=None))
+
+    def assert_structured_blocked_action(self, tool_name, arguments):
+        mcp = SimpleNamespace(
+            discover_tools=AsyncMock(return_value=[SimpleNamespace(name=tool_name)]),
+            call_tool=AsyncMock(),
+        )
+        outcome, _gemini, mcp = self.run_mocked(
+            [interaction(calls=[call(tool_name, arguments)])],
+            mcp=mcp,
+            return_outcome=True,
+        )
+
+        self.assertEqual(outcome, AgentOutcome(response=None, blocked_action=tool_name))
+        self.assertEqual(outcome.__dict__, {"response": None, "blocked_action": tool_name})
+        self.assertNotIn("confirmation_id", repr(outcome))
+        self.assertNotIn("private-jwt", repr(outcome))
+        mcp.call_tool.assert_not_awaited()
+
+    def test_structured_mode_identifies_blocked_preview_order(self):
+        self.assert_structured_blocked_action("preview_order", {"approve_high_value": True})
+
+    def test_structured_mode_identifies_blocked_place_order_without_arguments(self):
+        self.assert_structured_blocked_action(
+            "place_order", {"confirmation_id": "raw-confirmation-secret"}
+        )
+
+    def test_structured_mode_identifies_blocked_cancel_order(self):
+        self.assert_structured_blocked_action("cancel_order", {"order_id": 27})
+
+    def test_blocked_action_in_batch_prevents_every_mcp_call(self):
+        mcp = SimpleNamespace(
+            discover_tools=AsyncMock(return_value=[
+                SimpleNamespace(name="view_cart"),
+                SimpleNamespace(name="place_order"),
+            ]),
+            call_tool=AsyncMock(),
+        )
+        outcome, _gemini, mcp = self.run_mocked(
+            [interaction(calls=[
+                call("view_cart", {}, "read-call"),
+                call("place_order", {"confirmation_id": "raw-confirmation-secret"}, "place-call"),
+            ])],
+            mcp=mcp,
+            return_outcome=True,
+        )
+
+        self.assertEqual(outcome, AgentOutcome(response=None, blocked_action="place_order"))
+        self.assertNotIn("raw-confirmation-secret", repr(outcome))
+        mcp.call_tool.assert_not_awaited()
+
+    def test_history_uses_sdk_supported_role_preserving_interaction_steps(self):
+        _result, gemini, _mcp = self.run_mocked(
+            [interaction(output="Continue")],
+            history=[
+                {"role": "user", "content": "I like vegetarian food."},
+                {"role": "assistant", "content": "I will keep that in mind."},
+            ],
+        )
+
+        input_value = gemini.interactions.create.call_args.kwargs["input"]
+        validated_interaction = interactions.Interaction.model_validate(
+            {"status": "completed", "input": input_value}
+        )
+        self.assertEqual(
+            [(step.type, step.content[0].text) for step in validated_interaction.input],
+            [
+                ("user_input", "I like vegetarian food."),
+                ("model_output", "I will keep that in mind."),
+                ("user_input", "Please help"),
+            ],
+        )
+        self.assertNotIn("private-jwt", repr(input_value))
 
     def test_one_successful_mcp_call_and_preserved_function_call_id(self):
         result, gemini, mcp = self.run_mocked([
@@ -222,6 +302,17 @@ class GenieAgentTests(SimpleTestCase):
         )
         result, _gemini, mcp = self.run_mocked([
             interaction(calls=[call("preview_order", {}, "preview-call")])
+        ], mcp=mcp)
+        self.assertIn("explicit authorization", result)
+        mcp.call_tool.assert_not_awaited()
+
+    def test_cancel_order_is_blocked_without_explicit_authorization(self):
+        mcp = SimpleNamespace(
+            discover_tools=AsyncMock(return_value=[SimpleNamespace(name="cancel_order")]),
+            call_tool=AsyncMock(),
+        )
+        result, _gemini, mcp = self.run_mocked([
+            interaction(calls=[call("cancel_order", {"order_id": 12}, "cancel-call")])
         ], mcp=mcp)
         self.assertIn("explicit authorization", result)
         mcp.call_tool.assert_not_awaited()

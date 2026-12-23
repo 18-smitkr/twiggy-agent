@@ -1,0 +1,874 @@
+from datetime import timedelta
+from decimal import Decimal
+from unittest.mock import AsyncMock, patch
+
+import pytest
+from asgiref.sync import sync_to_async
+from django.contrib.auth import get_user_model
+from django.test import override_settings
+from django.utils import timezone
+from rest_framework.test import APIClient
+from rest_framework_simplejwt.tokens import AccessToken
+
+from cart.models import Cart, CartItem
+from conversations.models import Conversation, Message, PendingAction
+from conversations.services import create_order_placement_pending_action
+from genie.agent import AgentOutcome
+from menu.models import Dish
+from orders.models import Order, OrderConfirmation
+from restaurants.models import Restaurant
+
+
+User = get_user_model()
+
+
+def make_user(username: str):
+    return User.objects.create_user(
+        username=username,
+        email=f"{username}@example.com",
+        password="StrongPassword!42",
+    )
+
+
+def authenticated_client(user):
+    client = APIClient()
+    token = str(AccessToken.for_user(user))
+    client.credentials(HTTP_AUTHORIZATION=f"Bearer {token}")
+    return client, token
+
+
+def add_cart_item(user, *, price=Decimal("25.00"), available=True):
+    restaurant = Restaurant.objects.create(
+        name=f"Preview restaurant {user.username}",
+        city="Bengaluru",
+        is_open=True,
+    )
+    dish = Dish.objects.create(
+        restaurant=restaurant,
+        name="Vegetable Bowl",
+        is_veg=True,
+        contains_egg=False,
+        is_jain_friendly=True,
+        allergens=[],
+        price=price,
+        prep_time_minutes=10,
+        is_available=available,
+    )
+    cart = Cart.objects.create(user=user, restaurant=restaurant)
+    CartItem.objects.create(cart=cart, dish=dish, quantity=2)
+    return cart, dish
+
+
+@pytest.mark.django_db
+def test_authenticated_conversation_creation_and_user_scoped_listing():
+    owner = make_user("api-owner")
+    other = make_user("api-other")
+    owner_client, _token = authenticated_client(owner)
+    other_client, _other_token = authenticated_client(other)
+
+    created = owner_client.post(
+        "/api/conversations/", {"title": "Dinner"}, format="json"
+    )
+    default_title = owner_client.post("/api/conversations/", {}, format="json")
+    owner_override = owner_client.post(
+        "/api/conversations/", {"title": "Invalid", "user": other.pk}, format="json"
+    )
+    Conversation.objects.create(user=other, title="Private")
+
+    assert created.status_code == 201
+    assert created.data["title"] == "Dinner"
+    assert Conversation.objects.get(pk=created.data["id"]).user == owner
+    assert default_title.data["title"] == "New conversation"
+    assert owner_override.status_code == 400
+    listed = owner_client.get("/api/conversations/")
+    assert listed.status_code == 200
+    assert {item["id"] for item in listed.data} == {
+        created.data["id"],
+        default_title.data["id"],
+    }
+    assert other_client.get("/api/conversations/").data[0]["title"] == "Private"
+
+
+@pytest.mark.django_db
+def test_owned_detail_and_cross_user_conversation_access_is_404():
+    owner = make_user("detail-owner")
+    other = make_user("detail-other")
+    conversation = Conversation.objects.create(user=owner, title="Private")
+    owner_client, _token = authenticated_client(owner)
+    other_client, _other_token = authenticated_client(other)
+
+    assert owner_client.get(f"/api/conversations/{conversation.pk}/").status_code == 200
+    assert other_client.get(f"/api/conversations/{conversation.pk}/").status_code == 404
+
+
+@pytest.mark.django_db
+def test_message_listing_is_chronological_and_cross_user_access_is_404():
+    owner = make_user("messages-owner")
+    other = make_user("messages-other")
+    conversation = Conversation.objects.create(user=owner, title="History")
+    first = Message.objects.create(conversation=conversation, role="user", content="First")
+    second = Message.objects.create(
+        conversation=conversation, role="assistant", content="Second"
+    )
+    client, _token = authenticated_client(owner)
+    other_client, _other_token = authenticated_client(other)
+
+    response = client.get(f"/api/conversations/{conversation.pk}/messages/")
+    assert response.status_code == 200
+    assert [item["id"] for item in response.data] == [first.pk, second.pk]
+    assert (
+        other_client.get(f"/api/conversations/{conversation.pk}/messages/").status_code
+        == 404
+    )
+
+
+@pytest.mark.django_db
+def test_message_creation_saves_user_and_assistant_and_forwards_validated_jwt():
+    user = make_user("chat-owner")
+    conversation = Conversation.objects.create(user=user, title="Chat")
+    client, token = authenticated_client(user)
+    with patch(
+        "conversations.views.run_agent", new=AsyncMock(return_value="Hello back.")
+    ) as agent:
+        response = client.post(
+            f"/api/conversations/{conversation.pk}/messages/",
+            {"content": " Hello "},
+            format="json",
+        )
+
+    assert response.status_code == 201
+    assert response.data["user_message"]["content"] == "Hello"
+    assert response.data["user_message"]["role"] == Message.Role.USER
+    assert response.data["assistant_message"]["content"] == "Hello back."
+    assert response.data["assistant_message"]["role"] == Message.Role.ASSISTANT
+    assert list(conversation.messages.values_list("role", flat=True)) == [
+        Message.Role.USER,
+        Message.Role.ASSISTANT,
+    ]
+    agent.assert_awaited_once_with(
+        "Hello", user_token=token, history=[], return_outcome=True
+    )
+    assert token not in repr(response.data)
+
+
+@pytest.mark.django_db
+def test_user_message_exists_before_agent_execution():
+    user = make_user("pre-agent-save")
+    conversation = Conversation.objects.create(user=user, title="Chat")
+    client, _token = authenticated_client(user)
+
+    async def inspect_saved_message(*_args, **_kwargs):
+        exists = await sync_to_async(
+            lambda: Message.objects.filter(
+                conversation=conversation,
+                role=Message.Role.USER,
+                content="persist before agent",
+            ).exists()
+        )()
+        assert exists
+        return "Saved and answered."
+
+    with patch(
+        "conversations.views.run_agent",
+        new=AsyncMock(side_effect=inspect_saved_message),
+    ):
+        response = client.post(
+            f"/api/conversations/{conversation.pk}/messages/",
+            {"content": "persist before agent"},
+            format="json",
+        )
+
+    assert response.status_code == 201
+
+
+@pytest.mark.django_db
+def test_cross_user_message_creation_is_404_and_does_not_call_agent():
+    owner = make_user("send-owner")
+    other = make_user("send-other")
+    conversation = Conversation.objects.create(user=owner, title="Private")
+    client, _token = authenticated_client(other)
+    with patch("conversations.views.run_agent", new=AsyncMock()) as agent:
+        response = client.post(
+            f"/api/conversations/{conversation.pk}/messages/",
+            {"content": "Hello"},
+            format="json",
+        )
+
+    assert response.status_code == 404
+    assert not conversation.messages.exists()
+    agent.assert_not_awaited()
+
+
+@pytest.mark.django_db
+@pytest.mark.parametrize("content", ["", "   ", "x" * 10_001])
+def test_empty_or_oversized_message_is_rejected(content):
+    user = make_user(f"invalid-{len(content)}-{content[:1] or 'blank'}")
+    conversation = Conversation.objects.create(user=user, title="Chat")
+    client, _token = authenticated_client(user)
+    with patch("conversations.views.run_agent", new=AsyncMock()) as agent:
+        response = client.post(
+            f"/api/conversations/{conversation.pk}/messages/",
+            {"content": content},
+            format="json",
+        )
+
+    assert response.status_code == 400
+    assert not conversation.messages.exists()
+    agent.assert_not_awaited()
+
+
+@pytest.mark.django_db
+@pytest.mark.parametrize(
+    "extra",
+    [
+        {"role": "assistant"},
+        {"metadata": {"access_token": "secret"}},
+        {"user": 99},
+        {"authorized_actions": {"place_order": {}}},
+    ],
+)
+def test_message_api_rejects_client_controlled_fields(extra):
+    user = make_user(f"extra-{next(iter(extra))}")
+    conversation = Conversation.objects.create(user=user, title="Chat")
+    client, _token = authenticated_client(user)
+    with patch("conversations.views.run_agent", new=AsyncMock()) as agent:
+        response = client.post(
+            f"/api/conversations/{conversation.pk}/messages/",
+            {"content": "Hello", **extra},
+            format="json",
+        )
+
+    assert response.status_code == 400
+    assert not conversation.messages.exists()
+    agent.assert_not_awaited()
+
+
+@pytest.mark.django_db
+@pytest.mark.parametrize(
+    "secret_text",
+    ["eyJhbGciOiJIUzI1NiJ9.eyJzdWIiOiIxIn0.signaturevalue1234567890", "A" * 43],
+)
+@pytest.mark.parametrize(
+    "placement",
+    [
+        "{token}",
+        "please use {token} for this request",
+        "x{token}",
+        "{token}y",
+        "({token})!",
+    ],
+)
+def test_message_api_rejects_tokens_standalone_embedded_adjoining_and_punctuated(
+    secret_text, placement
+):
+    user = make_user(f"token-text-{len(secret_text)}-{len(placement)}")
+    conversation = Conversation.objects.create(user=user, title="Chat")
+    client, _token = authenticated_client(user)
+    content = placement.format(token=secret_text)
+
+    response = client.post(
+        f"/api/conversations/{conversation.pk}/messages/",
+        {"content": content},
+        format="json",
+    )
+
+    assert response.status_code == 400
+    assert not conversation.messages.exists()
+
+
+@pytest.mark.django_db
+@pytest.mark.parametrize(
+    "title",
+    [
+        "eyJhbGciOiJIUzI1NiJ9.eyJzdWIiOiIxIn0.signaturevalue1234567890",
+        "A" * 43,
+        "Dinner plans: eyJhbGciOiJIUzI1NiJ9.eyJzdWIiOiIxIn0.signaturevalue1234567890",
+        "Dinner plans: " + "A" * 43 + " today",
+        "x" + "A" * 43,
+        "A" * 43 + "y",
+        "(" + "A" * 43 + ")!",
+    ],
+)
+def test_conversation_title_rejects_standalone_and_embedded_tokens(title):
+    user = make_user(f"title-token-{len(title)}-{title[:1]}")
+    client, _token = authenticated_client(user)
+
+    response = client.post("/api/conversations/", {"title": title}, format="json")
+
+    assert response.status_code == 400
+    assert not Conversation.objects.filter(user=user).exists()
+
+
+@pytest.mark.django_db
+def test_agent_failure_is_safe_and_keeps_user_message():
+    user = make_user("failing-agent")
+    conversation = Conversation.objects.create(user=user, title="Chat")
+    client, token = authenticated_client(user)
+    with patch(
+        "conversations.views.run_agent",
+        new=AsyncMock(side_effect=RuntimeError(f"internal failure {token}")),
+    ):
+        response = client.post(
+            f"/api/conversations/{conversation.pk}/messages/",
+            {"content": "Please help"},
+            format="json",
+        )
+
+    assert response.status_code == 503
+    assert token not in response.content.decode()
+    assert list(conversation.messages.values_list("role", "content")) == [
+        (Message.Role.USER, "Please help")
+    ]
+
+
+@pytest.mark.django_db
+def test_sensitive_token_in_agent_response_is_not_persisted():
+    user = make_user("token-response")
+    conversation = Conversation.objects.create(user=user, title="Chat")
+    client, _token = authenticated_client(user)
+    with patch(
+        "conversations.views.run_agent", new=AsyncMock(return_value="A" * 43)
+    ):
+        response = client.post(
+            f"/api/conversations/{conversation.pk}/messages/",
+            {"content": "Please help"},
+            format="json",
+        )
+
+    assert response.status_code == 503
+    assert "A" * 43 not in response.content.decode()
+    assert list(conversation.messages.values_list("role", "content")) == [
+        (Message.Role.USER, "Please help")
+    ]
+
+
+@pytest.mark.django_db
+def test_recent_history_is_bounded_and_keeps_roles_in_order():
+    user = make_user("history-owner")
+    conversation = Conversation.objects.create(user=user, title="Long chat")
+    for index in range(15):
+        Message.objects.create(
+            conversation=conversation,
+            role=Message.Role.USER if index % 2 == 0 else Message.Role.ASSISTANT,
+            content=f"turn-{index}",
+        )
+    client, _token = authenticated_client(user)
+    with patch(
+        "conversations.views.run_agent", new=AsyncMock(return_value="response")
+    ) as agent:
+        response = client.post(
+            f"/api/conversations/{conversation.pk}/messages/",
+            {"content": "current turn"},
+            format="json",
+        )
+
+    assert response.status_code == 201
+    history = agent.await_args.kwargs["history"]
+    assert len(history) == 12
+    assert [turn["content"] for turn in history] == [f"turn-{i}" for i in range(3, 15)]
+    assert [turn["role"] for turn in history] == [
+        Message.Role.ASSISTANT if i % 2 else Message.Role.USER for i in range(3, 15)
+    ]
+    assert "authorized_actions" not in agent.await_args.kwargs
+
+
+@pytest.mark.django_db
+def test_history_is_isolated_to_requested_conversation():
+    user = make_user("isolated-history-owner")
+    requested = Conversation.objects.create(user=user, title="Requested")
+    other = Conversation.objects.create(user=user, title="Other")
+    Message.objects.create(
+        conversation=requested, role=Message.Role.USER, content="requested-user"
+    )
+    Message.objects.create(
+        conversation=requested,
+        role=Message.Role.ASSISTANT,
+        content="requested-assistant",
+    )
+    Message.objects.create(conversation=other, role=Message.Role.USER, content="other-user")
+    Message.objects.create(
+        conversation=other,
+        role=Message.Role.ASSISTANT,
+        content="other-assistant",
+    )
+    client, _token = authenticated_client(user)
+    with patch(
+        "conversations.views.run_agent", new=AsyncMock(return_value="response")
+    ) as agent:
+        response = client.post(
+            f"/api/conversations/{requested.pk}/messages/",
+            {"content": "requested-current"},
+            format="json",
+        )
+
+    assert response.status_code == 201
+    assert agent.await_args.kwargs["history"] == [
+        {"role": Message.Role.USER, "content": "requested-user"},
+        {"role": Message.Role.ASSISTANT, "content": "requested-assistant"},
+    ]
+
+
+@pytest.mark.django_db
+@pytest.mark.parametrize(
+    "secret_text",
+    [
+        "eyJhbGciOiJIUzI1NiJ9.eyJzdWIiOiIxIn0.signaturevalue1234567890",
+        "A" * 43,
+    ],
+)
+def test_contaminated_history_is_not_sent_to_agent_or_returned(secret_text):
+    user = make_user(f"bad-history-{len(secret_text)}")
+    conversation = Conversation.objects.create(user=user, title="Chat")
+    contaminated_content = f"Old note with an embedded credential: {secret_text}!"
+    Message.objects.create(
+        conversation=conversation,
+        role=Message.Role.USER,
+        content=contaminated_content,
+    )
+    client, _token = authenticated_client(user)
+    with patch("conversations.views.run_agent", new=AsyncMock()) as agent:
+        response = client.post(
+            f"/api/conversations/{conversation.pk}/messages/",
+            {"content": "A new safe turn"},
+            format="json",
+        )
+
+    assert response.status_code == 503
+    assert contaminated_content not in response.content.decode()
+    assert secret_text not in response.content.decode()
+    agent.assert_not_awaited()
+
+
+@pytest.mark.django_db
+@pytest.mark.parametrize(
+    "secret_text",
+    [
+        "eyJhbGciOiJIUzI1NiJ9.eyJzdWIiOiIxIn0.signaturevalue1234567890",
+        "A" * 43,
+    ],
+)
+def test_get_messages_does_not_expose_contaminated_message_content(secret_text):
+    user = make_user(f"bad-get-{len(secret_text)}")
+    conversation = Conversation.objects.create(user=user, title="Chat")
+    contaminated_content = f"Old note with embedded credential {secret_text}."
+    Message.objects.create(
+        conversation=conversation,
+        role=Message.Role.ASSISTANT,
+        content=contaminated_content,
+    )
+    client, _token = authenticated_client(user)
+
+    response = client.get(f"/api/conversations/{conversation.pk}/messages/")
+
+    assert response.status_code == 503
+    assert contaminated_content not in response.content.decode()
+    assert secret_text not in response.content.decode()
+
+
+@pytest.mark.django_db
+def test_authenticated_order_preview_uses_one_trusted_snapshot_and_creates_no_order():
+    user = make_user("order-preview-api")
+    conversation = Conversation.objects.create(user=user, title="Preview")
+    add_cart_item(user)
+    client, _token = authenticated_client(user)
+
+    from orders.services import build_order_preview
+
+    with (
+        patch(
+            "conversations.services.build_order_preview",
+            wraps=build_order_preview,
+        ) as preview_builder,
+        patch("conversations.views.run_agent", new=AsyncMock()) as agent,
+        patch("genie.mcp_client.MCPClient.call_tool", new=AsyncMock()) as mcp_call,
+    ):
+        response = client.post(
+            f"/api/conversations/{conversation.pk}/order-previews/",
+            {},
+            format="json",
+        )
+
+    assert response.status_code == 201
+    assert preview_builder.call_count == 1
+    agent.assert_not_awaited()
+    mcp_call.assert_not_awaited()
+    action = PendingAction.objects.get(pk=response.data["pending_action_id"])
+    assert response.data["status"] == PendingAction.Status.AWAITING_CONFIRMATION
+    assert action.cart_fingerprint
+    assert Decimal(response.data["order_preview"]["subtotal"]) == action.subtotal_snapshot
+    assert Decimal(response.data["order_preview"]["delivery_fee"]) == action.delivery_fee_snapshot
+    assert Decimal(response.data["order_preview"]["total"]) == action.total_snapshot
+    assert response.data["order_preview"]["items"][0]["quantity"] == 2
+    assert Order.objects.count() == 0
+    assert OrderConfirmation.objects.count() == 0
+    response_text = response.content.decode()
+    assert "confirmation_id" not in response_text
+    assert "confirmation_token_hash" not in response_text
+    assert "authorized_actions" not in response_text
+
+
+@pytest.mark.django_db
+def test_order_preview_is_404_for_another_users_conversation():
+    owner = make_user("preview-owner")
+    other = make_user("preview-other")
+    conversation = Conversation.objects.create(user=owner, title="Private")
+    add_cart_item(other)
+    client, _token = authenticated_client(other)
+
+    response = client.post(
+        f"/api/conversations/{conversation.pk}/order-previews/",
+        {},
+        format="json",
+    )
+
+    assert response.status_code == 404
+    assert not PendingAction.objects.exists()
+
+
+@pytest.mark.django_db
+@override_settings(ORDER_HIGH_VALUE_THRESHOLD=Decimal("40.00"))
+def test_high_value_order_preview_requires_separate_approval():
+    user = make_user("high-preview-api")
+    conversation = Conversation.objects.create(user=user, title="Preview")
+    add_cart_item(user, price=Decimal("25.00"))
+    client, _token = authenticated_client(user)
+
+    response = client.post(
+        f"/api/conversations/{conversation.pk}/order-previews/",
+        {},
+        format="json",
+    )
+
+    assert response.status_code == 201
+    action = PendingAction.objects.get(pk=response.data["pending_action_id"])
+    assert action.status == PendingAction.Status.AWAITING_HIGH_VALUE_APPROVAL
+    assert response.data["status"] == PendingAction.Status.AWAITING_HIGH_VALUE_APPROVAL
+    assert action.high_value_approved_at is None
+    assert Order.objects.count() == 0
+    assert OrderConfirmation.objects.count() == 0
+
+
+@pytest.mark.django_db
+@pytest.mark.parametrize("cart_state", ["missing", "invalid"])
+def test_order_preview_handles_missing_or_invalid_cart_safely(cart_state):
+    user = make_user(f"preview-{cart_state}-cart")
+    conversation = Conversation.objects.create(user=user, title="Preview")
+    if cart_state == "invalid":
+        add_cart_item(user, available=False)
+    client, _token = authenticated_client(user)
+
+    response = client.post(
+        f"/api/conversations/{conversation.pk}/order-previews/",
+        {},
+        format="json",
+    )
+
+    assert response.status_code == 409
+    assert "cart cannot be previewed" not in response.content.decode().lower()
+    assert not PendingAction.objects.exists()
+    assert Order.objects.count() == 0
+    assert OrderConfirmation.objects.count() == 0
+
+
+@pytest.mark.django_db
+def test_blocked_preview_order_is_resolved_by_conversations_without_mcp():
+    user = make_user("blocked-preview-chat")
+    conversation = Conversation.objects.create(user=user, title="Chat")
+    add_cart_item(user)
+    client, _token = authenticated_client(user)
+    blocked = AgentOutcome(response=None, blocked_action="preview_order")
+
+    with (
+        patch("conversations.views.run_agent", new=AsyncMock(return_value=blocked)) as agent,
+        patch("genie.mcp_client.MCPClient.call_tool", new=AsyncMock()) as mcp_call,
+    ):
+        response = client.post(
+            f"/api/conversations/{conversation.pk}/messages/",
+            {"content": "Prepare my order"},
+            format="json",
+        )
+
+    assert response.status_code == 201
+    assert response.data["status"] == PendingAction.Status.AWAITING_CONFIRMATION
+    assert response.data["order_preview"]["items"][0]["quantity"] == 2
+    assert response.data["assistant_message"]["content"] == (
+        "I've prepared your order preview. Please review it before confirming."
+    )
+    agent.assert_awaited_once()
+    assert agent.await_args.kwargs["return_outcome"] is True
+    assert "authorized_actions" not in agent.await_args.kwargs
+    mcp_call.assert_not_awaited()
+    assert list(conversation.messages.values_list("role", flat=True)) == [
+        Message.Role.USER,
+        Message.Role.ASSISTANT,
+    ]
+    assert Order.objects.count() == 0
+    assert OrderConfirmation.objects.count() == 0
+
+
+@pytest.mark.django_db
+@pytest.mark.parametrize("blocked_action", ["place_order", "cancel_order"])
+def test_blocked_place_or_cancel_proposal_stays_unexecuted(blocked_action):
+    user = make_user(f"blocked-{blocked_action}")
+    conversation = Conversation.objects.create(user=user, title="Chat")
+    client, _token = authenticated_client(user)
+    blocked = AgentOutcome(response=None, blocked_action=blocked_action)
+
+    with (
+        patch("conversations.views.run_agent", new=AsyncMock(return_value=blocked)),
+        patch("genie.mcp_client.MCPClient.call_tool", new=AsyncMock()) as mcp_call,
+    ):
+        response = client.post(
+            f"/api/conversations/{conversation.pk}/messages/",
+            {"content": "Do it"},
+            format="json",
+        )
+
+    assert response.status_code == 201
+    assert "not available yet" in response.data["assistant_message"]["content"]
+    assert PendingAction.objects.count() == 0
+    assert Order.objects.count() == 0
+    assert OrderConfirmation.objects.count() == 0
+    mcp_call.assert_not_awaited()
+
+
+@pytest.mark.django_db
+def test_sensitive_validation_still_blocks_unsafe_structured_agent_response():
+    user = make_user("unsafe-structured-response")
+    conversation = Conversation.objects.create(user=user, title="Chat")
+    client, _token = authenticated_client(user)
+    unsafe = "Stored text: " + "A" * 43
+
+    with patch(
+        "conversations.views.run_agent",
+        new=AsyncMock(return_value=AgentOutcome(response=unsafe, blocked_action=None)),
+    ):
+        response = client.post(
+            f"/api/conversations/{conversation.pk}/messages/",
+            {"content": "Please help"},
+            format="json",
+        )
+
+    assert response.status_code == 503
+    assert "A" * 43 not in response.content.decode()
+    assert list(conversation.messages.values_list("role", flat=True)) == [Message.Role.USER]
+
+
+def approval_url(conversation, action):
+    return (
+        f"/api/conversations/{conversation.pk}/pending-actions/"
+        f"{action.pk}/approve-high-value/"
+    )
+
+
+@pytest.mark.django_db
+@override_settings(ORDER_HIGH_VALUE_THRESHOLD=Decimal("40.00"))
+def test_authenticated_high_value_approval_advances_only_to_confirmation():
+    user = make_user("approve-high-api")
+    conversation = Conversation.objects.create(user=user, title="Preview")
+    add_cart_item(user, price=Decimal("25.00"))
+    pending_action = create_order_placement_pending_action(user, conversation)
+    client, _token = authenticated_client(user)
+
+    with (
+        patch("conversations.views.run_agent", new=AsyncMock()) as agent,
+        patch("genie.mcp_client.MCPClient.call_tool", new=AsyncMock()) as mcp_call,
+    ):
+        response = client.post(approval_url(conversation, pending_action), {}, format="json")
+
+    assert response.status_code == 200
+    pending_action.refresh_from_db()
+    assert pending_action.status == PendingAction.Status.AWAITING_CONFIRMATION
+    assert pending_action.high_value_approved_at is not None
+    assert response.data["pending_action_id"] == pending_action.pk
+    assert response.data["status"] == PendingAction.Status.AWAITING_CONFIRMATION
+    assert response.data["high_value_approved_at"] is not None
+    assert response.data["expires_at"] is not None
+    assert set(response.data) == {
+        "pending_action_id",
+        "status",
+        "high_value_approved_at",
+        "expires_at",
+    }
+    assert Order.objects.count() == 0
+    assert OrderConfirmation.objects.count() == 0
+    agent.assert_not_awaited()
+    mcp_call.assert_not_awaited()
+
+
+@pytest.mark.django_db
+@override_settings(ORDER_HIGH_VALUE_THRESHOLD=Decimal("40.00"))
+def test_high_value_approval_endpoint_requires_authentication():
+    user = make_user("approve-unauth")
+    conversation = Conversation.objects.create(user=user, title="Preview")
+    add_cart_item(user, price=Decimal("25.00"))
+    pending_action = create_order_placement_pending_action(user, conversation)
+    client = APIClient()
+
+    response = client.post(approval_url(conversation, pending_action), {}, format="json")
+
+    assert response.status_code in {401, 403}
+    pending_action.refresh_from_db()
+    assert pending_action.status == PendingAction.Status.AWAITING_HIGH_VALUE_APPROVAL
+
+
+@pytest.mark.django_db
+@override_settings(ORDER_HIGH_VALUE_THRESHOLD=Decimal("40.00"))
+def test_high_value_approval_hides_another_users_conversation():
+    owner = make_user("approve-owner")
+    other = make_user("approve-other")
+    conversation = Conversation.objects.create(user=owner, title="Private")
+    add_cart_item(owner, price=Decimal("25.00"))
+    pending_action = create_order_placement_pending_action(owner, conversation)
+    client, _token = authenticated_client(other)
+
+    response = client.post(approval_url(conversation, pending_action), {}, format="json")
+
+    assert response.status_code == 404
+    pending_action.refresh_from_db()
+    assert pending_action.status == PendingAction.Status.AWAITING_HIGH_VALUE_APPROVAL
+
+
+@pytest.mark.django_db
+@override_settings(ORDER_HIGH_VALUE_THRESHOLD=Decimal("40.00"))
+def test_high_value_approval_hides_action_from_another_conversation():
+    user = make_user("approve-foreign-action")
+    requested_conversation = Conversation.objects.create(user=user, title="Requested")
+    owning_conversation = Conversation.objects.create(user=user, title="Other")
+    add_cart_item(user, price=Decimal("25.00"))
+    pending_action = create_order_placement_pending_action(user, owning_conversation)
+    client, _token = authenticated_client(user)
+
+    response = client.post(
+        approval_url(requested_conversation, pending_action), {}, format="json"
+    )
+
+    assert response.status_code == 404
+    pending_action.refresh_from_db()
+    assert pending_action.status == PendingAction.Status.AWAITING_HIGH_VALUE_APPROVAL
+
+
+@pytest.mark.django_db
+def test_low_value_action_cannot_use_high_value_approval_endpoint():
+    user = make_user("approve-low-value")
+    conversation = Conversation.objects.create(user=user, title="Preview")
+    add_cart_item(user, price=Decimal("10.00"))
+    pending_action = create_order_placement_pending_action(user, conversation)
+    assert pending_action.status == PendingAction.Status.AWAITING_CONFIRMATION
+    client, _token = authenticated_client(user)
+
+    response = client.post(approval_url(conversation, pending_action), {}, format="json")
+
+    assert response.status_code == 409
+    pending_action.refresh_from_db()
+    assert pending_action.status == PendingAction.Status.AWAITING_CONFIRMATION
+    assert pending_action.high_value_approved_at is None
+
+
+@pytest.mark.django_db
+@override_settings(ORDER_HIGH_VALUE_THRESHOLD=Decimal("40.00"))
+def test_expired_high_value_action_cannot_be_approved():
+    user = make_user("approve-expired")
+    conversation = Conversation.objects.create(user=user, title="Preview")
+    add_cart_item(user, price=Decimal("25.00"))
+    pending_action = create_order_placement_pending_action(user, conversation)
+    PendingAction.objects.filter(pk=pending_action.pk).update(
+        expires_at=timezone.now() - timedelta(seconds=1)
+    )
+    client, _token = authenticated_client(user)
+
+    response = client.post(approval_url(conversation, pending_action), {}, format="json")
+
+    assert response.status_code == 409
+    pending_action.refresh_from_db()
+    assert pending_action.status == PendingAction.Status.AWAITING_HIGH_VALUE_APPROVAL
+    assert pending_action.high_value_approved_at is None
+
+
+@pytest.mark.django_db
+@override_settings(ORDER_HIGH_VALUE_THRESHOLD=Decimal("40.00"))
+def test_changed_cart_invalidates_action_through_approval_endpoint():
+    user = make_user("approve-changed-cart")
+    conversation = Conversation.objects.create(user=user, title="Preview")
+    _cart, dish = add_cart_item(user, price=Decimal("25.00"))
+    pending_action = create_order_placement_pending_action(user, conversation)
+    dish.price = Decimal("30.00")
+    dish.save(update_fields=("price",))
+    client, _token = authenticated_client(user)
+
+    response = client.post(approval_url(conversation, pending_action), {}, format="json")
+
+    assert response.status_code == 409
+    pending_action.refresh_from_db()
+    assert pending_action.status == PendingAction.Status.INVALIDATED
+    assert pending_action.high_value_approved_at is None
+    assert Order.objects.count() == 0
+    assert OrderConfirmation.objects.count() == 0
+
+
+@pytest.mark.django_db
+@override_settings(ORDER_HIGH_VALUE_THRESHOLD=Decimal("40.00"))
+def test_changed_delivery_price_invalidates_action_through_approval_endpoint():
+    user = make_user("approve-changed-fee")
+    conversation = Conversation.objects.create(user=user, title="Preview")
+    add_cart_item(user, price=Decimal("25.00"))
+    pending_action = create_order_placement_pending_action(user, conversation)
+    client, _token = authenticated_client(user)
+    with override_settings(ORDER_DELIVERY_FEE=Decimal("5.00")):
+        response = client.post(
+            approval_url(conversation, pending_action), {}, format="json"
+        )
+
+    assert response.status_code == 409
+    pending_action.refresh_from_db()
+    assert pending_action.status == PendingAction.Status.INVALIDATED
+    assert pending_action.high_value_approved_at is None
+
+
+@pytest.mark.django_db
+@override_settings(ORDER_HIGH_VALUE_THRESHOLD=Decimal("40.00"))
+@pytest.mark.parametrize(
+    "extra",
+    [
+        {"cart_fingerprint": "f" * 64},
+        {"high_value_approved": True},
+        {"user": 123},
+        {"authorized_actions": {"place_order": {}}},
+    ],
+)
+def test_high_value_approval_rejects_frontend_control_fields(extra):
+    user = make_user(f"approve-extra-{next(iter(extra))}")
+    conversation = Conversation.objects.create(user=user, title="Preview")
+    add_cart_item(user, price=Decimal("25.00"))
+    pending_action = create_order_placement_pending_action(user, conversation)
+    client, _token = authenticated_client(user)
+
+    response = client.post(
+        approval_url(conversation, pending_action), extra, format="json"
+    )
+
+    assert response.status_code == 400
+    pending_action.refresh_from_db()
+    assert pending_action.status == PendingAction.Status.AWAITING_HIGH_VALUE_APPROVAL
+    assert pending_action.high_value_approved_at is None
+
+
+@pytest.mark.django_db
+@override_settings(ORDER_HIGH_VALUE_THRESHOLD=Decimal("40.00"))
+def test_high_value_approval_cannot_be_reused_after_transition():
+    user = make_user("approve-reuse")
+    conversation = Conversation.objects.create(user=user, title="Preview")
+    add_cart_item(user, price=Decimal("25.00"))
+    pending_action = create_order_placement_pending_action(user, conversation)
+    client, _token = authenticated_client(user)
+
+    first = client.post(approval_url(conversation, pending_action), {}, format="json")
+    second = client.post(approval_url(conversation, pending_action), {}, format="json")
+
+    assert first.status_code == 200
+    assert second.status_code == 409
+    pending_action.refresh_from_db()
+    assert pending_action.status == PendingAction.Status.AWAITING_CONFIRMATION
+    assert pending_action.high_value_approved_at is not None
+    assert Order.objects.count() == 0
+    assert OrderConfirmation.objects.count() == 0
