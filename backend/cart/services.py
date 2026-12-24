@@ -44,23 +44,37 @@ def _allergen_names(value: Any) -> set[str]:
     return set()
 
 
+def _valid_allergen_list(value: Any) -> bool:
+    return isinstance(value, list) and all(
+        isinstance(item, str) and bool(item.strip()) for item in value
+    )
+
+
 def validate_dish_for_user(user: User, dish: Dish) -> None:
-    """Fail closed; Dish flags cannot distinguish egg-only from meat-plus-egg."""
+    """Apply dietary screening and fail closed on malformed/unknown allergen data."""
     if not dish.is_available:
         raise CartRuleViolation("This dish is currently unavailable.")
     if not dish.restaurant.is_open:
         raise CartRuleViolation("This restaurant is currently closed.")
 
+    if not isinstance(dish.is_veg, bool) or not isinstance(dish.contains_egg, bool) or (dish.is_veg and dish.contains_egg):
+        raise CartRuleViolation("This dish has invalid dietary classification data.")
     compatible = {
         User.Diet.VEG: dish.is_veg and not dish.contains_egg,
         User.Diet.JAIN: dish.is_veg and not dish.contains_egg and dish.is_jain_friendly,
-        User.Diet.EGGETARIAN: (dish.is_veg and not dish.contains_egg) or dish.contains_egg,
+        User.Diet.EGGETARIAN: (dish.is_veg and not dish.contains_egg) or (not dish.is_veg and dish.contains_egg),
         User.Diet.NONVEG: True,
     }.get(user.diet, False)
     if not compatible:
         raise CartRuleViolation("This dish does not meet your dietary preference.")
 
+    if not _valid_allergen_list(user.allergens):
+        raise CartRuleViolation("Your allergen profile is invalid. Update it before ordering.")
+    if not _valid_allergen_list(dish.allergens):
+        raise CartRuleViolation("Allergen information for this dish is unavailable.")
     profile_allergens = _allergen_names(user.allergens)
+    if profile_allergens and not dish.allergens_known:
+        raise CartRuleViolation("Allergen information for this dish is unavailable.")
     dish_allergens = _allergen_names(dish.allergens)
     conflicts = profile_allergens & dish_allergens
     if conflicts:

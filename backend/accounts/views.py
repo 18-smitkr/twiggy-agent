@@ -7,6 +7,7 @@ from django.utils import timezone
 from rest_framework import generics, status
 from rest_framework.exceptions import AuthenticationFailed
 from rest_framework.permissions import AllowAny, IsAuthenticated
+from rest_framework.throttling import ScopedRateThrottle
 from rest_framework.request import Request
 from rest_framework.response import Response
 from rest_framework.views import APIView
@@ -56,10 +57,19 @@ class ProfileView(generics.RetrieveUpdateAPIView):
         return self.request.user
 
 
+class EvaluationTokenThrottle(ScopedRateThrottle):
+    """Read the endpoint-only configurable rate without changing other scopes."""
+
+    def get_rate(self):
+        return settings.EVALUATION_TOKEN_THROTTLE_RATE
+
+
 class EvaluationTokenView(APIView):
     """Issue standalone, short-lived MCP credentials for evaluator-created users."""
 
     permission_classes = [AllowAny, RejectMCPCredentialPermission]
+    throttle_classes = [EvaluationTokenThrottle]
+    throttle_scope = "evaluation_token"
 
     def post(self, request: Request) -> Response:
         serializer = EvaluationTokenRequestSerializer(data=request.data)

@@ -33,11 +33,14 @@ def make_dish(restaurant: Restaurant, **overrides: object) -> Dish:
         "contains_egg": False,
         "is_jain_friendly": True,
         "allergens": [],
+        "allergens_known": True,
         "price": Decimal("12.35"),
         "prep_time_minutes": 10,
         "is_available": True,
     }
     values.update(overrides)
+    if values.get("contains_egg") is True and "is_veg" not in overrides:
+        values["is_veg"] = False
     return Dish.objects.create(restaurant=restaurant, **values)
 
 
@@ -228,7 +231,7 @@ def test_unavailable_dish_and_closed_restaurant_are_rejected() -> None:
 def test_vegetarian_profile_rejects_meat_and_egg_dishes() -> None:
     restaurant = make_restaurant()
     meat = make_dish(restaurant, is_veg=False)
-    egg = make_dish(restaurant, name="Egg Dish", contains_egg=True)
+    egg = make_dish(restaurant, name="Egg Dish", contains_egg=True, is_veg=False)
     client, _ = authenticated_client(diet="veg")
 
     meat_response = client.post("/api/cart/items/", {"dish_id": meat.id}, format="json")
@@ -254,12 +257,46 @@ def test_jain_profile_requires_jain_friendly_vegetarian_dish() -> None:
 
 @pytest.mark.django_db
 def test_eggetarian_profile_allows_vegetarian_flagged_egg_dish() -> None:
-    egg_dish = make_dish(make_restaurant(), contains_egg=True)
+    egg_dish = make_dish(make_restaurant(), contains_egg=True, is_veg=False)
     client, _ = authenticated_client(diet="eggetarian")
 
     response = client.post("/api/cart/items/", {"dish_id": egg_dish.id}, format="json")
 
     assert response.status_code == 201
+
+
+@pytest.mark.django_db
+def test_eggetarian_does_not_receive_nonvegetarian_dish_with_egg_allergen() -> None:
+    dish = make_dish(
+        make_restaurant(), name="Meat with egg allergen", contains_egg=False,
+        is_veg=False, allergens=["egg"], allergens_known=True,
+    )
+    client, _ = authenticated_client(diet="eggetarian")
+    response = client.post("/api/cart/items/", {"dish_id": dish.pk}, format="json")
+    assert response.status_code == 400
+    assert CartItem.objects.filter(dish=dish).count() == 0
+
+
+@pytest.mark.django_db
+def test_unknown_or_malformed_dish_allergens_fail_closed_for_declared_allergen() -> None:
+    unknown = make_dish(make_restaurant(), allergens=["peanut"], allergens_known=False)
+    malformed = make_dish(make_restaurant(), name="Malformed", allergens={"peanut": True}, allergens_known=True)
+    client, _ = authenticated_client(allergens=["peanut"])
+    for dish in (unknown, malformed):
+        response = client.post("/api/cart/items/", {"dish_id": dish.pk}, format="json")
+        assert response.status_code == 400
+    assert CartItem.objects.count() == 0
+
+
+@pytest.mark.django_db
+def test_malformed_stored_profile_allergens_fail_closed() -> None:
+    dish = make_dish(make_restaurant(), allergens_known=True)
+    client, user = authenticated_client()
+    user.allergens = {"peanut": True}
+    user.save(update_fields=("allergens",))
+    response = client.post("/api/cart/items/", {"dish_id": dish.pk}, format="json")
+    assert response.status_code == 400
+    assert CartItem.objects.count() == 0
 
 
 @pytest.mark.django_db
@@ -296,7 +333,7 @@ def test_nonvegetarian_profile_can_add_nonvegetarian_dish() -> None:
 
 @pytest.mark.django_db
 def test_allergen_rejection_normalizes_case_and_whitespace() -> None:
-    dish = make_dish(make_restaurant(), allergens=["  PeaNuts "])
+    dish = make_dish(make_restaurant(), allergens=["  PeaNuts "], allergens_known=True)
     client, _ = authenticated_client(allergens=[" peanuts  "])
 
     response = client.post("/api/cart/items/", {"dish_id": dish.id}, format="json")

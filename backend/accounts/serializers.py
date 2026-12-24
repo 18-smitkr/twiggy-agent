@@ -56,6 +56,8 @@ class UserRegistrationSerializer(serializers.ModelSerializer):
         )
 
     def validate(self, attrs: dict[str, Any]) -> dict[str, Any]:
+        if "allergens" in attrs:
+            attrs["allergens"] = _validated_allergen_list(attrs["allergens"])
         candidate = User(**{key: value for key, value in attrs.items() if key != "password"})
         try:
             validate_password(attrs["password"], user=candidate)
@@ -97,6 +99,8 @@ class UserProfileSerializer(serializers.ModelSerializer):
         read_only_fields = ("username",)
 
     def validate(self, attrs: dict[str, Any]) -> dict[str, Any]:
+        if "allergens" in attrs:
+            attrs["allergens"] = _validated_allergen_list(attrs["allergens"])
         current_lat = getattr(self.instance, "delivery_latitude", None)
         current_lon = getattr(self.instance, "delivery_longitude", None)
         latitude = attrs.get("delivery_latitude", current_lat)
@@ -106,6 +110,15 @@ class UserProfileSerializer(serializers.ModelSerializer):
                 "delivery_coordinates": "Provide both delivery_latitude and delivery_longitude, or clear both."
             })
         return attrs
+
+
+def _validated_allergen_list(value: Any) -> list[str]:
+    if not isinstance(value, list) or any(not isinstance(item, str) for item in value):
+        raise serializers.ValidationError("Allergens must be a list of non-empty names.")
+    normalized = [item.strip() for item in value]
+    if any(not item or len(item) > 100 for item in normalized):
+        raise serializers.ValidationError("Allergens must be a list of non-empty names.")
+    return list(dict.fromkeys(normalized))
 
 class EvaluationTokenRequestSerializer(serializers.Serializer):
     diet = serializers.ChoiceField(choices=User.Diet.choices)

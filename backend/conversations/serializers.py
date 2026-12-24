@@ -1,26 +1,19 @@
-import re
 from typing import Any
 
 from rest_framework import serializers
 
 from conversations.models import Conversation, Message
-
-
-_JWT_PATTERN = re.compile(
-    r"[A-Za-z0-9_-]{10,}\.[A-Za-z0-9_-]{10,}\.[A-Za-z0-9_-]{10,}"
-)
-# OrderConfirmation IDs are generated with secrets.token_urlsafe(32): 43
-# URL-safe characters. That format is indistinguishable from a legitimate
-# opaque identifier, so valid 43-character identifiers can be rejected too.
-_ORDER_CONFIRMATION_TOKEN_PATTERN = re.compile(r"[A-Za-z0-9_-]{43}")
+from sensitive_data import validate_no_sensitive_credential
 
 
 def validate_no_sensitive_tokens(value: str) -> str:
-    """Reject JWTs and current-format order tokens anywhere in user text."""
-    if _JWT_PATTERN.search(value) or _ORDER_CONFIRMATION_TOKEN_PATTERN.search(value):
+    """Reject token-like credentials anywhere in persisted conversation text."""
+    try:
+        validate_no_sensitive_credential(value)
+    except ValueError:
         raise serializers.ValidationError(
             "Token-like credentials cannot be stored in conversation text."
-        )
+        ) from None
     return value
 
 

@@ -43,6 +43,8 @@ def make_dish(restaurant: Restaurant, **overrides: object) -> Dish:
         "cuisine": "South Indian",
         "is_veg": True,
         "is_jain_friendly": True,
+        "allergens": [],
+        "allergens_known": True,
         "spice_level": "Mild",
         "price": Decimal("125.00"),
         "prep_time_minutes": 12,
@@ -63,6 +65,36 @@ def test_restaurant_listing_returns_open_orderable_restaurants() -> None:
     assert response.status_code == 200
     assert [item["id"] for item in response.data] == [restaurant.id]
     assert response.data[0]["available_dish_count"] == 1
+
+
+@pytest.mark.django_db
+def test_discovery_uses_profile_city_diet_budget_and_delivery_coordinates():
+    user = User.objects.create_user(
+        username="profile-discovery", email="profile-discovery@example.com",
+        city="Bengaluru", diet="veg", budget=Decimal("100.00"),
+        delivery_latitude="12.971600", delivery_longitude="77.594600",
+    )
+    suitable = make_restaurant(name="Suitable", city="Bengaluru")
+    make_dish(suitable, price=Decimal("75.00"), prep_time_minutes=8)
+    expensive = make_restaurant(name="Over budget", city="Bengaluru")
+    make_dish(expensive, price=Decimal("125.00"))
+    other_city = make_restaurant(name="Other city", city="Mysuru")
+    make_dish(other_city, price=Decimal("50.00"))
+    client = APIClient()
+    client.force_authenticate(user=user)
+
+    response = client.get("/api/restaurants/?max_eta_minutes=30")
+    request_specific = client.get("/api/restaurants/?city=Mysuru&max_price=50")
+    below_budget = client.get("/api/restaurants/?max_price=50")
+    menu = client.get(f"/api/restaurants/{suitable.pk}/menu/")
+
+    assert response.status_code == 200
+    assert [row["id"] for row in response.data] == [suitable.pk]
+    assert response.data[0]["estimated_delivery_minutes"] is not None
+    assert [row["id"] for row in request_specific.data] == [other_city.pk]
+    assert below_budget.data == []
+    assert menu.status_code == 200 and len(menu.data) == 1
+    assert menu.data[0]["price"] == "75.00"
 
 
 @pytest.mark.django_db

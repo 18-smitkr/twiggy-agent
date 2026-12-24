@@ -164,6 +164,7 @@ def dish_values(source: dict[str, Any], restaurant: Any) -> dict[str, Any]:
         "cuisine": restaurant.cuisine, "is_veg": veg_type == "veg",
         "contains_egg": veg_type == "egg", "is_jain_friendly": source["jain_friendly"],
         "spice_level": str(source["spice_level"]), "allergens": source["allergens"],
+        "allergens_known": True,
         "price": Decimal(source["price"]), "prep_time_minutes": source["prep_minutes"],
         "rating": Decimal(str(source["rating"])), "is_available": True,
     }

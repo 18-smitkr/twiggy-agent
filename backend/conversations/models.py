@@ -1,6 +1,8 @@
 from django.conf import settings
 from django.db import models
 from django.db.models import F, Q
+from django.core.exceptions import ValidationError
+from sensitive_data import safe_tool_result, validate_no_sensitive_credential
 
 
 class Conversation(models.Model):
@@ -19,6 +21,13 @@ class Conversation(models.Model):
         indexes = [
             models.Index(fields=("user", "-updated_at"), name="conv_user_updated_idx"),
         ]
+
+    def save(self, *args, **kwargs):
+        try:
+            validate_no_sensitive_credential(self.title)
+        except ValueError:
+            raise ValidationError({"title": "Token-like credentials cannot be stored."}) from None
+        return super().save(*args, **kwargs)
 
     def __str__(self) -> str:
         label = self.title or "Untitled conversation"
@@ -55,6 +64,13 @@ class Message(models.Model):
             ),
         ]
 
+    def save(self, *args, **kwargs):
+        try:
+            validate_no_sensitive_credential(self.content)
+            safe_tool_result(self.metadata)
+        except ValueError:
+            raise ValidationError("Message content or metadata contains restricted data.") from None
+        return super().save(*args, **kwargs)
     def __str__(self) -> str:
         return f"{self.get_role_display()} message in conversation {self.conversation_id}"
 

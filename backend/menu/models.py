@@ -22,6 +22,7 @@ class Dish(models.Model):
     is_jain_friendly = models.BooleanField(default=False, db_index=True)
     spice_level = models.CharField(max_length=50, blank=True)
     allergens = models.JSONField(default=list, blank=True)
+    allergens_known = models.BooleanField(default=False)
     price = models.DecimalField(
         max_digits=10,
         decimal_places=2,
@@ -54,6 +55,10 @@ class Dish(models.Model):
             models.CheckConstraint(
                 condition=Q(prep_time_minutes__gt=0),
                 name="dish_prep_time_positive",
+            ),
+            models.CheckConstraint(
+                condition=~Q(is_veg=True, contains_egg=True),
+                name="dish_diet_flags_consistent",
             ),
             models.CheckConstraint(
                 condition=Q(rating__isnull=True)

@@ -73,7 +73,14 @@ class RestaurantSearchQuerySerializer(StrictQuerySerializer):
             raise serializers.ValidationError(
                 {"coordinates": "Provide both latitude and longitude."}
             )
-        if "max_eta_minutes" in attrs and "latitude" not in attrs:
+        has_request_coordinates = "latitude" in attrs
+        user = getattr(self.context.get("request"), "user", None)
+        has_profile_coordinates = (
+            user is not None
+            and getattr(user, "delivery_latitude", None) is not None
+            and getattr(user, "delivery_longitude", None) is not None
+        )
+        if "max_eta_minutes" in attrs and not (has_request_coordinates or has_profile_coordinates):
             raise serializers.ValidationError(
                 {"coordinates": "Latitude and longitude are required for ETA filtering."}
             )
@@ -193,6 +200,7 @@ class DishSerializer(serializers.ModelSerializer):
             "is_jain_friendly",
             "spice_level",
             "allergens",
+            "allergens_known",
             "price",
             "prep_time_minutes",
             "rating",

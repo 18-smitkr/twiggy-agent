@@ -7,6 +7,7 @@ import pytest
 from django.contrib.auth import get_user_model
 from django.core.management import call_command, CommandError
 from django.db import connection
+from django.core.cache import cache
 from django.test import override_settings
 from rest_framework.test import APIClient
 from rest_framework.exceptions import AuthenticationFailed, ValidationError
@@ -17,6 +18,11 @@ from accounts.views import _issue_mcp_access_token
 
 
 User = get_user_model()
+
+
+@pytest.fixture(autouse=True)
+def clear_throttle_cache():
+    cache.clear()
 
 
 def registration_data(**overrides: object) -> dict[str, object]:
@@ -206,6 +212,7 @@ def test_evaluation_token_is_mcp_scoped_and_cannot_access_consequential_routes()
         contains_egg=False,
         is_jain_friendly=True,
         allergens=[],
+        allergens_known=True,
         price=Decimal("35.00"),
         prep_time_minutes=12,
         is_available=True,
@@ -288,6 +295,7 @@ def test_mcp_permission_matrix_denies_unallowlisted_routes_and_methods_without_w
         contains_egg=False,
         is_jain_friendly=True,
         allergens=[],
+        allergens_known=True,
         price=Decimal("25.00"),
         prep_time_minutes=10,
         is_available=True,
@@ -585,6 +593,18 @@ def test_profile_requires_authentication_and_returns_current_user() -> None:
 
 
 @pytest.mark.django_db
+@pytest.mark.parametrize("allergens", ["peanuts", None, [""], [1], {"peanut": True}])
+def test_profile_api_rejects_malformed_allergen_lists(allergens):
+    user = User.objects.create_user(username="profile-allergen", email="profile-allergen@example.com")
+    client = APIClient()
+    client.force_authenticate(user=user)
+    response = client.patch("/api/profile/", {"allergens": allergens}, format="json")
+    assert response.status_code == 400
+    user.refresh_from_db()
+    assert user.allergens == []
+
+
+@pytest.mark.django_db
 def test_profile_updates_are_isolated_to_authenticated_user() -> None:
     first_user = User.objects.create_user(
         username="first-user",
@@ -788,6 +808,18 @@ def test_evaluation_token_rejects_user_id_input() -> None:
 
 
 @pytest.mark.django_db
+@override_settings(EVALUATION_TOKEN_THROTTLE_RATE="2/min")
+def test_public_evaluation_endpoint_has_configurable_endpoint_specific_throttle():
+    cache.clear()
+    client = APIClient()
+    assert client.post("/api/eval/token/", evaluation_data(), format="json").status_code == 200
+    assert client.post("/api/eval/token/", evaluation_data(), format="json").status_code == 200
+    limited = client.post("/api/eval/token/", evaluation_data(), format="json")
+    assert limited.status_code == 429
+    assert User.objects.count() == 2
+
+
+@pytest.mark.django_db
 def test_public_evaluation_endpoint_keeps_its_existing_profile_contract() -> None:
     response = APIClient().post(
         "/api/eval/token/",
@@ -920,6 +952,7 @@ def test_local_application_credential_completes_explicit_high_value_order_workfl
         contains_egg=False,
         is_jain_friendly=True,
         allergens=[],
+        allergens_known=True,
         price="25.00",
         prep_time_minutes=10,
         is_available=True,

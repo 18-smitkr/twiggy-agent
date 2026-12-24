@@ -12,6 +12,7 @@ from typing import Any
 from django.conf import settings
 from django.db import transaction
 from django.utils import timezone
+from audit import audit_event
 
 from conversations.models import Conversation, PendingAction
 from orders.models import Order
@@ -320,6 +321,7 @@ def record_high_value_approval(
     # Raise only after the transaction commits so an invalidated action stays invalidated.
     if mismatch:
         raise PendingActionError("Cart changed after preview; pending action was invalidated.")
+    audit_event("high_value_approval", outcome="success", user_id=user.pk, conversation_id=owned_conversation.pk, action_id=action.pk)
     return action
 
 
@@ -452,11 +454,14 @@ def issue_execution_grant(
 
     # Raise after commit for stale/expired transitions so they persist.
     if expired:
+        audit_event("execution_grant", outcome="failed", reason="expired", user_id=user.pk, conversation_id=action.conversation_id, action_id=action.pk)
         raise PendingActionError("Pending action has expired.")
     if invalidated:
+        audit_event("execution_grant", outcome="failed", reason="stale_state", user_id=user.pk, conversation_id=action.conversation_id, action_id=action.pk)
         raise PendingActionError("Pending action is stale and was invalidated.")
     if action is None or issued_credential is None:
         raise PendingActionError("Execution authorization could not be issued.")
+    audit_event("execution_grant", outcome="issued", operation=action.execution_grant_operation, user_id=user.pk, conversation_id=action.conversation_id, action_id=action.pk)
     return IssuedExecutionGrant(credential=issued_credential, pending_action=action)
 
 
@@ -476,6 +481,7 @@ def revoke_execution_grant(
         raise PendingActionError("Consumed execution grants cannot be revoked.")
     action.status = PendingAction.Status.INVALIDATED
     action.save(update_fields=("status", "updated_at"))
+    audit_event("execution_grant", outcome="revoked", user_id=user.pk, conversation_id=owned_conversation.pk, action_id=action.pk)
     return action
 
 
@@ -730,11 +736,15 @@ def consume_execution_grant(
                     invalidated = True
 
     if expired:
+        audit_event("execution_grant", outcome="failed", reason="expired", user_id=user.pk, conversation_id=action.conversation_id, action_id=action.pk)
         raise PendingActionError("Execution authorization has expired.")
     if invalidated:
+        audit_event("execution_grant", outcome="failed", reason="stale_state", user_id=user.pk, conversation_id=action.conversation_id, action_id=action.pk)
         raise PendingActionError("Authorized commerce state changed; action was invalidated.")
     if completed_order is None or action is None:
         raise PendingActionError("Execution authorization could not be completed.")
+    audit_event("execution_grant", outcome="consumed", operation=action.execution_grant_operation, user_id=user.pk, conversation_id=action.conversation_id, action_id=action.pk, order_id=completed_order.pk)
+    audit_event("order_placed" if action.action_type == PendingAction.ActionType.ORDER_PLACEMENT else "order_cancelled", outcome="success", user_id=user.pk, action_id=action.pk, order_id=completed_order.pk)
     return completed_order, action
 
 
@@ -823,11 +833,13 @@ def confirm_order_placement(
                 )
 
     if invalidated:
+        audit_event("order_placed", outcome="failed", reason="stale_state", user_id=user.pk, conversation_id=action.conversation_id, action_id=action.pk)
         raise PendingActionError(
             "The order preview changed or requires renewed approval. Please preview again."
         )
     if order is None:
         raise PendingActionError("Order placement could not be completed.")
+    audit_event("order_placed", outcome="success", user_id=user.pk, conversation_id=action.conversation_id, action_id=action.pk, order_id=order.pk)
     return order, action
 
 
@@ -885,7 +897,9 @@ def confirm_order_cancellation(
 
     # Raise after commit so stale/expired action transitions persist.
     if rejected:
+        audit_event("order_cancelled", outcome="failed", reason="stale_state", user_id=user.pk, conversation_id=action.conversation_id, action_id=action.pk)
         raise PendingActionError("Order cancellation is no longer available.")
+    audit_event("order_cancelled", outcome="success", user_id=user.pk, conversation_id=action.conversation_id, action_id=action.pk, order_id=cancelled_order.pk)
     return cancelled_order, action
 
 

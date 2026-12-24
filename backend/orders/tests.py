@@ -62,6 +62,7 @@ def make_dish(
         contains_egg=False,
         is_jain_friendly=True,
         allergens=[],
+        allergens_known=True,
         price=price,
         prep_time_minutes=10,
         is_available=True,

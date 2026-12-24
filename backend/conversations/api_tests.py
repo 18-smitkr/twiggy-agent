@@ -7,6 +7,7 @@ from unittest.mock import AsyncMock, patch
 
 import pytest
 from asgiref.sync import sync_to_async
+from django.core.exceptions import ValidationError
 from django.contrib.auth import get_user_model
 from django.test import override_settings
 from django.utils import timezone
@@ -120,6 +121,7 @@ def add_cart_item(user, *, price=Decimal("25.00"), available=True):
         contains_egg=False,
         is_jain_friendly=True,
         allergens=[],
+        allergens_known=True,
         price=price,
         prep_time_minutes=10,
         is_available=available,
@@ -127,6 +129,26 @@ def add_cart_item(user, *, price=Decimal("25.00"), available=True):
     cart = Cart.objects.create(user=user, restaurant=restaurant)
     CartItem.objects.create(cart=cart, dish=dish, quantity=2)
     return cart, dish
+
+
+@pytest.mark.django_db
+def test_conversation_title_and_message_metadata_reject_credentials():
+    user = make_user("sensitive-chat")
+    client, _token = authenticated_client(user)
+    jwt = "eyJhbGciOiJIUzI1NiJ9.eyJ1c2VyX2lkIjoxfQ.signature_payload_value"
+    title = client.post("/api/conversations/", {"title": f"Dinner {jwt}"}, format="json")
+    assert title.status_code == 400
+    conversation = Conversation.objects.create(user=user, title="Safe title")
+    # Message metadata is currently not accepted by the public API; the model
+    # guard also protects internal and admin persistence paths.
+    with pytest.raises(ValidationError):
+        Message.objects.create(
+            conversation=conversation,
+            role=Message.Role.ASSISTANT,
+            content="Safe response",
+            metadata={"execution_grant": "A" * 43},
+        )
+    assert Message.objects.filter(conversation=conversation).count() == 0
 
 
 @pytest.mark.django_db
@@ -490,11 +512,12 @@ def test_contaminated_history_is_not_sent_to_agent_or_returned(secret_text):
     user = make_user(f"bad-history-{len(secret_text)}")
     conversation = Conversation.objects.create(user=user, title="Chat")
     contaminated_content = f"Old note with an embedded credential: {secret_text}!"
-    Message.objects.create(
+    contaminated = Message.objects.create(
         conversation=conversation,
         role=Message.Role.USER,
-        content=contaminated_content,
+        content="Previously accepted safe message",
     )
+    Message.objects.filter(pk=contaminated.pk).update(content=contaminated_content)
     client, _token = authenticated_client(user)
     with patch("conversations.views.run_agent", new=AsyncMock()) as agent:
         response = client.post(
@@ -521,11 +544,12 @@ def test_get_messages_does_not_expose_contaminated_message_content(secret_text):
     user = make_user(f"bad-get-{len(secret_text)}")
     conversation = Conversation.objects.create(user=user, title="Chat")
     contaminated_content = f"Old note with embedded credential {secret_text}."
-    Message.objects.create(
+    contaminated = Message.objects.create(
         conversation=conversation,
         role=Message.Role.ASSISTANT,
-        content=contaminated_content,
+        content="Previously accepted safe message",
     )
+    Message.objects.filter(pk=contaminated.pk).update(content=contaminated_content)
     client, _token = authenticated_client(user)
 
     response = client.get(f"/api/conversations/{conversation.pk}/messages/")

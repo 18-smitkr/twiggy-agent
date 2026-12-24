@@ -15,6 +15,7 @@ from restaurants.serializers import (
     RestaurantSearchQuerySerializer,
 )
 from restaurants.services import attach_delivery_estimates
+from cart.services import CartRuleViolation, validate_dish_for_user
 
 
 def _restaurant_for_identifier(identifier: str) -> Restaurant:
@@ -42,50 +43,62 @@ def _restaurant_catalogue_queryset() -> QuerySet[Restaurant]:
 
 class RestaurantListView(APIView):
     def get(self, request: Request) -> Response:
-        params = RestaurantSearchQuerySerializer(data=request.query_params)
+        params = RestaurantSearchQuerySerializer(
+            data=request.query_params,
+            context={"request": request},
+        )
         params.is_valid(raise_exception=True)
         filters = params.validated_data
 
-        queryset = _restaurant_catalogue_queryset().filter(
-            is_open=True,
-            available_dish_count__gt=0,
-        )
-        if "city" in filters:
-            queryset = queryset.filter(city__icontains=filters["city"])
+        user = request.user
+        queryset = _restaurant_catalogue_queryset().filter(is_open=True, available_dish_count__gt=0)
+        city = filters.get("city") or (user.city if user.city.strip() else None)
+        if city:
+            queryset = queryset.filter(city__icontains=city)
         if "cuisine" in filters:
             queryset = queryset.filter(cuisine__icontains=filters["cuisine"])
         if "min_rating" in filters:
             queryset = queryset.filter(rating__gte=filters["min_rating"])
-
-        dish_filters: dict[str, object] = {"is_available": True}
-        if "is_veg" in filters:
-            dish_filters["is_veg"] = filters["is_veg"]
-        if "max_price" in filters:
-            dish_filters["price__lte"] = filters["max_price"]
-        if len(dish_filters) > 1:
-            matching_dishes = Dish.objects.filter(
-                restaurant_id=OuterRef("pk"),
-                **dish_filters,
-            )
-            queryset = queryset.annotate(
-                has_matching_available_dish=Exists(matching_dishes)
-            ).filter(has_matching_available_dish=True)
-
-        queryset = queryset.annotate(
-            min_available_prep=Min(
-                "dishes__prep_time_minutes",
-                filter=Q(dishes__is_available=True),
-            )
-        )
-        if "max_eta_minutes" in filters:
-            queryset = queryset.filter(min_available_prep__lte=filters["max_eta_minutes"])
+        effective_budget = filters.get("max_price")
+        if user.budget > 0:
+            effective_budget = min(effective_budget, user.budget) if effective_budget is not None else user.budget
 
         restaurants = list(queryset)
-        if "latitude" in filters:
+        eligible_by_restaurant = {}
+        candidate_dishes = Dish.objects.filter(
+            restaurant_id__in=[restaurant.pk for restaurant in restaurants], is_available=True
+        ).select_related("restaurant").order_by("restaurant_id", "prep_time_minutes", "id")
+        for dish in candidate_dishes:
+            try:
+                validate_dish_for_user(user, dish)
+            except CartRuleViolation:
+                continue
+            if "is_veg" in filters and dish.is_veg != filters["is_veg"]:
+                continue
+            if effective_budget is not None and dish.price > effective_budget:
+                continue
+            eligible_by_restaurant.setdefault(dish.restaurant_id, []).append(dish)
+
+        restaurants = [restaurant for restaurant in restaurants if eligible_by_restaurant.get(restaurant.pk)]
+        for restaurant in restaurants:
+            eligible = eligible_by_restaurant[restaurant.pk]
+            restaurant.min_available_prep = min(d.prep_time_minutes for d in eligible)
+            restaurant.min_available_price = min(d.price for d in eligible)
+            restaurant.available_dish_count = len(eligible)
+        if "max_eta_minutes" in filters:
+            if (
+                filters.get("latitude", user.delivery_latitude) is None
+                or filters.get("longitude", user.delivery_longitude) is None
+            ):
+                return Response({"detail": "Delivery coordinates are required for ETA filtering."}, status=400)
+            restaurants = [r for r in restaurants if r.min_available_prep <= filters["max_eta_minutes"]]
+        latitude = filters.get("latitude", user.delivery_latitude)
+        longitude = filters.get("longitude", user.delivery_longitude)
+        if latitude is not None and longitude is not None:
             restaurants = attach_delivery_estimates(
                 restaurants,
-                user_latitude=filters["latitude"],
-                user_longitude=filters["longitude"],
+                user_latitude=latitude,
+                user_longitude=longitude,
                 max_eta_minutes=filters.get("max_eta_minutes"),
             )
         else:
@@ -111,6 +124,7 @@ class RestaurantMenuView(APIView):
         params = RestaurantMenuQuerySerializer(data=request.query_params)
         params.is_valid(raise_exception=True)
         filters = params.validated_data
+        user = request.user
         queryset: QuerySet[Dish] = Dish.objects.filter(
             restaurant_id=restaurant.pk,
             is_available=True,
@@ -125,5 +139,16 @@ class RestaurantMenuView(APIView):
             queryset = queryset.filter(price__lte=filters["max_price"])
         if "spice_level" in filters:
             queryset = queryset.filter(spice_level__iexact=filters["spice_level"])
-
-        return Response(DishSerializer(queryset, many=True).data)
+        effective_budget = filters.get("max_price")
+        if user.budget > 0:
+            effective_budget = min(effective_budget, user.budget) if effective_budget is not None else user.budget
+        if effective_budget is not None:
+            queryset = queryset.filter(price__lte=effective_budget)
+        dishes = []
+        for dish in queryset:
+            try:
+                validate_dish_for_user(user, dish)
+            except CartRuleViolation:
+                continue
+            dishes.append(dish)
+        return Response(DishSerializer(dishes, many=True).data)

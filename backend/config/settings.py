@@ -128,7 +128,11 @@ REST_FRAMEWORK = {
     "DEFAULT_FILTER_BACKENDS": [
         "django_filters.rest_framework.DjangoFilterBackend",
     ],
+    "DEFAULT_THROTTLE_RATES": {
+        "evaluation_token": os.environ.get("EVALUATION_TOKEN_THROTTLE_RATE", "10/min"),
+    },
 }
+EVALUATION_TOKEN_THROTTLE_RATE = os.environ.get("EVALUATION_TOKEN_THROTTLE_RATE", "10/min")
 
 SIMPLE_JWT = {
     "ACCESS_TOKEN_LIFETIME": timedelta(minutes=15),

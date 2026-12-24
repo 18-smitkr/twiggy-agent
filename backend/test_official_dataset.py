@@ -47,6 +47,7 @@ def test_mapping_preserves_ids_values_relationship_and_defaults():
     dish = dish_values(egg_source, restaurant)
     assert dish["restaurant"] is restaurant
     assert dish["is_veg"] is False and dish["contains_egg"] is True
+    assert dish["allergens_known"] is True
     assert dish["cuisine"] == restaurant.cuisine
     assert dish["spice_level"] == str(egg_source["spice_level"])
     assert dish["allergens"] == egg_source["allergens"]
