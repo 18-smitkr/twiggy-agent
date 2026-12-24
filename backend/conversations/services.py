@@ -1,7 +1,11 @@
 from __future__ import annotations
 
+import hashlib
+import hmac
 import re
-from datetime import timedelta
+import secrets
+from dataclasses import dataclass, field
+from datetime import datetime, timedelta, timezone as datetime_timezone
 from decimal import Decimal
 from typing import Any
 
@@ -32,6 +36,29 @@ _ACTIVE_STATUSES = frozenset(
 
 class PendingActionError(Exception):
     """A pending action cannot be created or transitioned as requested."""
+
+
+@dataclass(frozen=True)
+class ValidatedExecutionCredentialContext:
+    """Trusted expiries from validated app and delegated MCP credentials.
+
+    Internal callers must populate these values from the validated Django
+    application token (for example, ``request.auth``) and the validated or
+    freshly Django-issued delegated MCP token. Never build this context from
+    request-body timestamps or unverified JWT payloads.
+    """
+
+    user_id: int
+    parent_application_expires_at: datetime
+    delegated_mcp_expires_at: datetime
+
+
+@dataclass(frozen=True)
+class IssuedExecutionGrant:
+    """Raw one-time credential plus its action; hide it from repr/debug output."""
+
+    credential: str = field(repr=False)
+    pending_action: PendingAction
 
 
 def _require_authenticated_user(user: Any) -> None:
@@ -88,6 +115,90 @@ def _ensure_active_and_unexpired(action: PendingAction, now=None) -> None:
         raise PendingActionError("Pending action is not active.")
     if action.expires_at <= current_time:
         raise PendingActionError("Pending action has expired.")
+
+
+def _execution_grant_expiry(
+    action: PendingAction,
+    credential_context: ValidatedExecutionCredentialContext,
+    *,
+    user_id: int,
+    now: datetime,
+) -> datetime:
+    lifetime_seconds = settings.EXECUTION_GRANT_LIFETIME_SECONDS
+    if (
+        isinstance(lifetime_seconds, bool)
+        or not isinstance(lifetime_seconds, int)
+        or lifetime_seconds <= 0
+    ):
+        raise PendingActionError("Execution grant lifetime is not configured.")
+    if not isinstance(credential_context, ValidatedExecutionCredentialContext):
+        raise PendingActionError("Validated credential context is required.")
+    if (
+        isinstance(credential_context.user_id, bool)
+        or not isinstance(credential_context.user_id, int)
+        or credential_context.user_id != user_id
+    ):
+        raise PendingActionError("Validated credential context is invalid.")
+    credential_expiries = (
+        credential_context.parent_application_expires_at,
+        credential_context.delegated_mcp_expires_at,
+    )
+    if any(
+        not isinstance(expiry, datetime) or not timezone.is_aware(expiry)
+        for expiry in credential_expiries
+    ):
+        raise PendingActionError("Validated credential expiry is invalid.")
+    if not timezone.is_aware(now):
+        raise PendingActionError("Current time is invalid.")
+
+    now_utc = now.astimezone(datetime_timezone.utc)
+    expires_at = min(
+        now_utc + timedelta(seconds=lifetime_seconds),
+        action.expires_at.astimezone(datetime_timezone.utc),
+        credential_context.parent_application_expires_at.astimezone(datetime_timezone.utc),
+        credential_context.delegated_mcp_expires_at.astimezone(datetime_timezone.utc),
+    )
+    if expires_at <= now_utc:
+        raise PendingActionError("No usable execution grant lifetime remains.")
+    return expires_at
+
+
+def _validate_execution_credential_context(
+    credential_context: ValidatedExecutionCredentialContext,
+    *,
+    user_id: int,
+    now: datetime,
+    check_expiry: bool = True,
+) -> None:
+    if not isinstance(credential_context, ValidatedExecutionCredentialContext):
+        raise PendingActionError("Validated MCP credential context is required.")
+    if (
+        isinstance(credential_context.user_id, bool)
+        or not isinstance(credential_context.user_id, int)
+        or credential_context.user_id != user_id
+    ):
+        raise PendingActionError("Execution authorization is invalid.")
+    expiries = (
+        credential_context.parent_application_expires_at,
+        credential_context.delegated_mcp_expires_at,
+    )
+    if any(not isinstance(expiry, datetime) or not timezone.is_aware(expiry) for expiry in expiries):
+        raise PendingActionError("Execution authorization is invalid.")
+    if check_expiry and any(expiry <= now for expiry in expiries):
+        raise PendingActionError("Execution credential is expired.")
+
+
+def _execution_grant_hash_matches(action: PendingAction, credential: Any) -> bool:
+    if not isinstance(credential, str) or not credential or len(credential) > 512:
+        return False
+    stored_hash = action.execution_grant_hash
+    if not isinstance(stored_hash, str) or not _FINGERPRINT_PATTERN.fullmatch(stored_hash):
+        return False
+    try:
+        candidate_hash = hashlib.sha256(credential.encode("utf-8")).hexdigest()
+    except UnicodeEncodeError:
+        return False
+    return hmac.compare_digest(stored_hash, candidate_hash)
 
 
 def create_order_placement_pending_action(
@@ -210,6 +321,421 @@ def record_high_value_approval(
     if mismatch:
         raise PendingActionError("Cart changed after preview; pending action was invalidated.")
     return action
+
+
+def issue_execution_grant(
+    user: Any,
+    conversation: Conversation | int,
+    pending_action: PendingAction | int,
+    *,
+    credential_context: ValidatedExecutionCredentialContext,
+) -> IssuedExecutionGrant:
+    """Authorize one exact order action for a short, server-issued credential.
+
+    This is an internal service contract. Credential expiries must come from
+    validated authentication state; request data and unverified JWT claims are
+    not acceptable sources. No commerce operation or network call occurs here.
+    """
+    _require_authenticated_user(user)
+    expired = False
+    invalidated = False
+    issued_credential = None
+    action = None
+
+    with transaction.atomic():
+        owned_conversation = _lock_owned_conversation(user, conversation)
+        action = _lock_owned_action(user, owned_conversation, pending_action)
+        if action.status != PendingAction.Status.AWAITING_CONFIRMATION:
+            raise PendingActionError("Pending action is not awaiting confirmation.")
+        if action.action_type not in {
+            PendingAction.ActionType.ORDER_PLACEMENT,
+            PendingAction.ActionType.ORDER_CANCELLATION,
+        }:
+            raise PendingActionError("Pending action type is not supported.")
+
+        if action.expires_at <= timezone.now():
+            action.status = PendingAction.Status.EXPIRED
+            action.save(update_fields=("status", "updated_at"))
+            expired = True
+        else:
+            if action.action_type == PendingAction.ActionType.ORDER_PLACEMENT:
+                try:
+                    current_snapshot = build_order_preview(user)
+                except OrderRuleViolation:
+                    current_snapshot = None
+
+                # build_order_preview acquires user, cart, item, dish and
+                # restaurant locks while this transaction holds conversation
+                # and PendingAction locks.
+                if action.expires_at <= timezone.now():
+                    action.status = PendingAction.Status.EXPIRED
+                    action.save(update_fields=("status", "updated_at"))
+                    expired = True
+                elif current_snapshot is None or (
+                    current_snapshot.fingerprint != action.cart_fingerprint
+                    or current_snapshot.subtotal != action.subtotal_snapshot
+                    or current_snapshot.delivery_fee != action.delivery_fee_snapshot
+                    or current_snapshot.total != action.total_snapshot
+                ):
+                    action.status = PendingAction.Status.INVALIDATED
+                    action.save(update_fields=("status", "updated_at"))
+                    invalidated = True
+                else:
+                    requires_high_value_approval = (
+                        action.high_value_approval_required
+                        or current_snapshot.total > settings.ORDER_HIGH_VALUE_THRESHOLD
+                    )
+                    if requires_high_value_approval and action.high_value_approved_at is None:
+                        action.status = PendingAction.Status.INVALIDATED
+                        action.save(update_fields=("status", "updated_at"))
+                        invalidated = True
+            else:
+                try:
+                    target_order = Order.objects.select_for_update().get(
+                        pk=action.target_order_id,
+                        user_id=user.pk,
+                    )
+                except Order.DoesNotExist:
+                    target_order = None
+
+                # Recheck after acquiring the target order lock.
+                if action.expires_at <= timezone.now():
+                    action.status = PendingAction.Status.EXPIRED
+                    action.save(update_fields=("status", "updated_at"))
+                    expired = True
+                elif target_order is None or target_order.status not in (
+                    Order.Status.PLACED,
+                    Order.Status.ACCEPTED,
+                ):
+                    action.status = PendingAction.Status.INVALIDATED
+                    action.save(update_fields=("status", "updated_at"))
+                    invalidated = True
+
+            if not expired and not invalidated:
+                # Generate only after authoritative checks. The raw credential
+                # remains local to this return value and is never persisted.
+                issued_credential = secrets.token_urlsafe(32)
+                grant_hash = hashlib.sha256(issued_credential.encode("ascii")).hexdigest()
+
+                # This final check is adjacent to the state transition. It also
+                # bounds the grant by both already-validated credential expiries.
+                issue_time = timezone.now()
+                if action.expires_at <= issue_time:
+                    action.status = PendingAction.Status.EXPIRED
+                    action.save(update_fields=("status", "updated_at"))
+                    expired = True
+                    issued_credential = None
+                else:
+                    grant_expires_at = _execution_grant_expiry(
+                        action,
+                        credential_context,
+                        user_id=user.pk,
+                        now=issue_time,
+                    )
+                    action.status = PendingAction.Status.EXECUTION_AUTHORIZED
+                    action.execution_grant_hash = grant_hash
+                    action.execution_grant_operation = (
+                        "place_order"
+                        if action.action_type == PendingAction.ActionType.ORDER_PLACEMENT
+                        else "cancel_order"
+                    )
+                    action.execution_grant_expires_at = grant_expires_at
+                    action.save(
+                        update_fields=(
+                            "status",
+                            "execution_grant_hash",
+                            "execution_grant_operation",
+                            "execution_grant_expires_at",
+                            "updated_at",
+                        )
+                    )
+
+    # Raise after commit for stale/expired transitions so they persist.
+    if expired:
+        raise PendingActionError("Pending action has expired.")
+    if invalidated:
+        raise PendingActionError("Pending action is stale and was invalidated.")
+    if action is None or issued_credential is None:
+        raise PendingActionError("Execution authorization could not be issued.")
+    return IssuedExecutionGrant(credential=issued_credential, pending_action=action)
+
+
+@transaction.atomic
+def revoke_execution_grant(
+    user: Any,
+    conversation: Conversation | int,
+    pending_action: PendingAction | int,
+) -> PendingAction:
+    """Terminally invalidate an unconsumed grant without revealing its secret."""
+    _require_authenticated_user(user)
+    owned_conversation = _lock_owned_conversation(user, conversation)
+    action = _lock_owned_action(user, owned_conversation, pending_action)
+    if action.status != PendingAction.Status.EXECUTION_AUTHORIZED:
+        raise PendingActionError("Pending action is not execution-authorized.")
+    if action.execution_grant_consumed_at is not None:
+        raise PendingActionError("Consumed execution grants cannot be revoked.")
+    action.status = PendingAction.Status.INVALIDATED
+    action.save(update_fields=("status", "updated_at"))
+    return action
+
+
+class _GrantExpiredDuringExecution(Exception):
+    """Roll back nested commerce writes, then persist grant expiry outside it."""
+
+
+def consume_execution_grant(
+    user: Any,
+    conversation: Conversation | int,
+    pending_action: PendingAction | int,
+    raw_credential: str,
+    expected_operation: str,
+    *,
+    credential_context: ValidatedExecutionCredentialContext,
+    target_order_id: int | None = None,
+) -> tuple[Order, PendingAction]:
+    """Validate and atomically consume one trusted MCP execution grant.
+
+    This internal service must only receive the raw grant from trusted MCP
+    transport and a context built from validated credential authentication.
+    It never returns either credential or any OrderConfirmation credential.
+    """
+    _require_authenticated_user(user)
+    if not isinstance(expected_operation, str) or expected_operation not in {
+        "place_order",
+        "cancel_order",
+    }:
+        raise PendingActionError("Execution authorization is invalid.")
+
+    expired = False
+    invalidated = False
+    completed_order = None
+    action = None
+
+    with transaction.atomic():
+        owned_conversation = _lock_owned_conversation(user, conversation)
+        action = _lock_owned_action(user, owned_conversation, pending_action)
+        if action.status != PendingAction.Status.EXECUTION_AUTHORIZED:
+            raise PendingActionError("Execution authorization is invalid.")
+        if (
+            action.action_type == PendingAction.ActionType.ORDER_PLACEMENT
+            and action.execution_grant_operation == "place_order"
+        ):
+            action_operation = "place_order"
+        elif (
+            action.action_type == PendingAction.ActionType.ORDER_CANCELLATION
+            and action.execution_grant_operation == "cancel_order"
+        ):
+            action_operation = "cancel_order"
+        else:
+            raise PendingActionError("Execution authorization is invalid.")
+        if expected_operation != action_operation:
+            raise PendingActionError("Execution authorization is invalid.")
+        if action_operation == "place_order" and target_order_id is not None:
+            raise PendingActionError("Execution authorization is invalid.")
+        if action_operation == "cancel_order" and (
+            isinstance(target_order_id, bool)
+            or not isinstance(target_order_id, int)
+            or target_order_id != action.target_order_id
+        ):
+            raise PendingActionError("Execution authorization is invalid.")
+        if (
+            action.execution_grant_consumed_at is not None
+            or action.execution_grant_expires_at is None
+            or action.execution_grant_hash is None
+            or not _execution_grant_hash_matches(action, raw_credential)
+        ):
+            raise PendingActionError("Execution authorization is invalid.")
+
+        now = timezone.now()
+        _validate_execution_credential_context(
+            credential_context,
+            user_id=user.pk,
+            now=now,
+            check_expiry=False,
+        )
+        if action.expires_at <= now or action.execution_grant_expires_at <= now:
+            action.status = PendingAction.Status.EXPIRED
+            action.save(update_fields=("status", "updated_at"))
+            expired = True
+        else:
+            _validate_execution_credential_context(
+                credential_context,
+                user_id=user.pk,
+                now=now,
+            )
+
+        if not expired and action_operation == "place_order":
+            try:
+                current_snapshot = build_order_preview(user)
+            except OrderRuleViolation:
+                current_snapshot = None
+
+            # Preview locks the user/cart/items/dishes/restaurant after the
+            # conversation and action locks. Recheck every expiry after them.
+            now = timezone.now()
+            _validate_execution_credential_context(
+                credential_context,
+                user_id=user.pk,
+                now=now,
+                check_expiry=False,
+            )
+            if action.expires_at <= now or action.execution_grant_expires_at <= now:
+                action.status = PendingAction.Status.EXPIRED
+                action.save(update_fields=("status", "updated_at"))
+                expired = True
+            else:
+                _validate_execution_credential_context(
+                    credential_context,
+                    user_id=user.pk,
+                    now=now,
+                )
+            if not expired and (current_snapshot is None or (
+                current_snapshot.fingerprint != action.cart_fingerprint
+                or current_snapshot.subtotal != action.subtotal_snapshot
+                or current_snapshot.delivery_fee != action.delivery_fee_snapshot
+                or current_snapshot.total != action.total_snapshot
+            )):
+                action.status = PendingAction.Status.INVALIDATED
+                action.save(update_fields=("status", "updated_at"))
+                invalidated = True
+            elif not expired:
+                requires_high_value_approval = (
+                    action.high_value_approval_required
+                    or current_snapshot.total > settings.ORDER_HIGH_VALUE_THRESHOLD
+                )
+                if requires_high_value_approval and action.high_value_approved_at is None:
+                    action.status = PendingAction.Status.INVALIDATED
+                    action.save(update_fields=("status", "updated_at"))
+                    invalidated = True
+                else:
+                    try:
+                        # Nested savepoint keeps order, confirmation and cart
+                        # writes reversible until grant consumption is stored.
+                        with transaction.atomic():
+                            confirmation_id, _confirmation = create_order_confirmation(
+                                user,
+                                current_snapshot,
+                                high_value_approved=(
+                                    action.high_value_approved_at is not None
+                                ),
+                            )
+                            completed_order = place_confirmed_order(user, confirmation_id)
+                            now = timezone.now()
+                            if (
+                                action.expires_at <= now
+                                or action.execution_grant_expires_at <= now
+                            ):
+                                raise _GrantExpiredDuringExecution
+                            _validate_execution_credential_context(
+                                credential_context,
+                                user_id=user.pk,
+                                now=now,
+                            )
+                            action.status = PendingAction.Status.COMPLETED
+                            action.execution_grant_consumed_at = now
+                            action.result_order = completed_order
+                            action.completed_at = now
+                            action.save(
+                                update_fields=(
+                                    "status",
+                                    "execution_grant_consumed_at",
+                                    "result_order",
+                                    "completed_at",
+                                    "updated_at",
+                                )
+                            )
+                    except _GrantExpiredDuringExecution:
+                        completed_order = None
+                        action.status = PendingAction.Status.EXPIRED
+                        action.execution_grant_consumed_at = None
+                        action.result_order = None
+                        action.completed_at = None
+                        action.save(update_fields=("status", "updated_at"))
+                        expired = True
+                    except OrderRuleViolation:
+                        completed_order = None
+                        action.status = PendingAction.Status.INVALIDATED
+                        action.save(update_fields=("status", "updated_at"))
+                        invalidated = True
+        elif not expired:
+            try:
+                target_order = Order.objects.select_for_update().get(
+                    pk=action.target_order_id,
+                    user_id=user.pk,
+                )
+            except Order.DoesNotExist:
+                target_order = None
+
+            now = timezone.now()
+            _validate_execution_credential_context(
+                credential_context,
+                user_id=user.pk,
+                now=now,
+                check_expiry=False,
+            )
+            if action.expires_at <= now or action.execution_grant_expires_at <= now:
+                action.status = PendingAction.Status.EXPIRED
+                action.save(update_fields=("status", "updated_at"))
+                expired = True
+            else:
+                _validate_execution_credential_context(
+                    credential_context,
+                    user_id=user.pk,
+                    now=now,
+                )
+            if not expired and (target_order is None or target_order.status not in (
+                Order.Status.PLACED,
+                Order.Status.ACCEPTED,
+            )):
+                action.status = PendingAction.Status.INVALIDATED
+                action.save(update_fields=("status", "updated_at"))
+                invalidated = True
+            elif not expired:
+                try:
+                    with transaction.atomic():
+                        completed_order = cancel_order(user, target_order.pk)
+                        now = timezone.now()
+                        if (
+                            action.expires_at <= now
+                            or action.execution_grant_expires_at <= now
+                        ):
+                            raise _GrantExpiredDuringExecution
+                        _validate_execution_credential_context(
+                            credential_context,
+                            user_id=user.pk,
+                            now=now,
+                        )
+                        action.status = PendingAction.Status.COMPLETED
+                        action.execution_grant_consumed_at = now
+                        action.completed_at = now
+                        action.save(
+                            update_fields=(
+                                "status",
+                                "execution_grant_consumed_at",
+                                "completed_at",
+                                "updated_at",
+                            )
+                        )
+                except _GrantExpiredDuringExecution:
+                    completed_order = None
+                    action.status = PendingAction.Status.EXPIRED
+                    action.execution_grant_consumed_at = None
+                    action.completed_at = None
+                    action.save(update_fields=("status", "updated_at"))
+                    expired = True
+                except OrderRuleViolation:
+                    completed_order = None
+                    action.status = PendingAction.Status.INVALIDATED
+                    action.save(update_fields=("status", "updated_at"))
+                    invalidated = True
+
+    if expired:
+        raise PendingActionError("Execution authorization has expired.")
+    if invalidated:
+        raise PendingActionError("Authorized commerce state changed; action was invalidated.")
+    if completed_order is None or action is None:
+        raise PendingActionError("Execution authorization could not be completed.")
+    return completed_order, action
 
 
 def confirm_order_placement(

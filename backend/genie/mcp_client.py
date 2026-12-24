@@ -3,9 +3,12 @@
 from __future__ import annotations
 
 import asyncio
+import hmac
 import json
 import os
+import re
 from contextlib import asynccontextmanager
+from dataclasses import dataclass, field
 from urllib.error import HTTPError, URLError
 from dataclasses import dataclass
 from typing import Any, AsyncIterator
@@ -13,6 +16,13 @@ from urllib.parse import urlsplit
 from urllib.request import HTTPRedirectHandler, Request, build_opener
 
 from django.conf import settings
+
+try:
+    import httpx2 as _httpx2
+except ImportError:  # pragma: no cover - reported when an MCP connection is requested
+    _HTTPX2AuthBase = object
+else:
+    _HTTPX2AuthBase = _httpx2.Auth
 
 
 TOOL_ACCESS = {
@@ -56,6 +66,60 @@ class MCPToolValidationError(MCPClientError):
     pass
 
 
+@dataclass(frozen=True)
+class TrustedExecutionTransportContext:
+    """Single-call transport authority kept outside MCP arguments and reprs."""
+
+    execution_grant: str = field(repr=False)
+    delegated_mcp_credential: str = field(repr=False)
+    conversation_id: int
+    pending_action_id: int
+    operation: str
+    target_order_id: int | None = None
+
+    def __post_init__(self) -> None:
+        if (
+            not isinstance(self.execution_grant, str)
+            or re.fullmatch(r"[A-Za-z0-9_-]{43}", self.execution_grant) is None
+            or not isinstance(self.delegated_mcp_credential, str)
+            or not self.delegated_mcp_credential.strip()
+            or any(character.isspace() for character in self.delegated_mcp_credential)
+            or isinstance(self.conversation_id, bool)
+            or not isinstance(self.conversation_id, int)
+            or self.conversation_id <= 0
+            or isinstance(self.pending_action_id, bool)
+            or not isinstance(self.pending_action_id, int)
+            or self.pending_action_id <= 0
+            or not isinstance(self.operation, str)
+            or self.operation not in {"place_order", "cancel_order"}
+            or (
+                self.operation == "place_order"
+                and self.target_order_id is not None
+            )
+            or (
+                self.operation == "cancel_order"
+                and (
+                    isinstance(self.target_order_id, bool)
+                    or not isinstance(self.target_order_id, int)
+                    or self.target_order_id <= 0
+                )
+            )
+        ):
+            raise MCPToolValidationError("Execution transport context is invalid.")
+
+    def request_headers(self) -> dict[str, str]:
+        """Return headers for one MCP tools/call POST only."""
+        headers = {
+            "X-Twiggy-Execution-Grant": self.execution_grant,
+            "X-Twiggy-Conversation-ID": str(self.conversation_id),
+            "X-Twiggy-Pending-Action-ID": str(self.pending_action_id),
+            "X-Twiggy-Execution-Operation": self.operation,
+        }
+        if self.target_order_id is not None:
+            headers["X-Twiggy-Target-Order-ID"] = str(self.target_order_id)
+        return headers
+
+
 class _RejectRedirectHandler(HTTPRedirectHandler):
     """Reject every redirect instead of forwarding bearer headers elsewhere."""
 
@@ -74,6 +138,45 @@ class _RejectRedirectHandler(HTTPRedirectHandler):
     http_error_303 = _reject
     http_error_307 = _reject
     http_error_308 = _reject
+
+
+async def _reject_sensitive_redirect(response: Any) -> None:
+    """Reject every response redirect on a one-call grant-bearing MCP session."""
+    if 300 <= response.status_code < 400:
+        raise MCPConnectionError("Redirects are not accepted for authorized MCP execution.")
+
+
+class _ExecutionGrantAuth(_HTTPX2AuthBase):
+    """Apply one grant only to the matching MCP tools/call HTTP request."""
+
+    requires_request_body = True
+
+    def __init__(self, endpoint_url: str, context: TrustedExecutionTransportContext):
+        self._endpoint = urlsplit(endpoint_url)
+        self._context = context
+
+    async def async_auth_flow(self, request: Any):
+        if (
+            request.method.upper() == "POST"
+            and request.url.scheme == self._endpoint.scheme
+            and request.url.host == self._endpoint.hostname
+            and request.url.port == self._endpoint.port
+            and request.url.path == (self._endpoint.path or "/")
+        ):
+            try:
+                payload = json.loads(request.content)
+                params = payload.get("params") if isinstance(payload, dict) else None
+                matches = (
+                    payload.get("method") == "tools/call"
+                    and isinstance(params, dict)
+                    and params.get("name") == self._context.operation
+                )
+            except (TypeError, UnicodeError, ValueError):
+                matches = False
+            if matches:
+                for name, value in self._context.request_headers().items():
+                    request.headers[name] = value
+        yield request
 
 
 def _validated_django_api_origin(value: str) -> str:
@@ -124,6 +227,31 @@ def _server_url() -> str:
     )).strip().rstrip("/") or "http://127.0.0.1:8001/mcp"
 
 
+def _validated_mcp_server_url(value: str) -> str:
+    try:
+        parsed = urlsplit(value)
+        hostname = parsed.hostname
+        _port = parsed.port
+    except (TypeError, ValueError) as exc:
+        raise MCPConfigurationError("MCP server origin is invalid or insecure.") from None
+    if (
+        parsed.scheme.lower() not in {"http", "https"}
+        or not parsed.netloc
+        or not hostname
+        or parsed.username is not None
+        or parsed.password is not None
+        or parsed.query
+        or parsed.fragment
+        or parsed.netloc.endswith(":")
+        or (
+            parsed.scheme.lower() == "http"
+            and hostname.lower() not in {"localhost", "127.0.0.1", "::1"}
+        )
+    ):
+        raise MCPConfigurationError("MCP server origin is invalid or insecure.")
+    return value
+
+
 def _validate_token(user_token: str) -> None:
     if not isinstance(user_token, str) or not user_token.strip() or any(c.isspace() for c in user_token):
         raise MCPAuthenticationError("A valid bearer credential is required for MCP access.")
@@ -163,7 +291,8 @@ class MCPClient:
     def __init__(self, *, timeout_seconds: float = 15.0, server_url: str | None = None):
         if timeout_seconds <= 0:
             raise MCPConfigurationError("MCP timeout must be greater than zero.")
-        self.server_url = (server_url or _server_url()).strip().rstrip("/")
+        configured_url = (server_url or _server_url()).strip().rstrip("/")
+        self.server_url = _validated_mcp_server_url(configured_url)
         if not self.server_url:
             raise MCPConfigurationError("MCP server URL is not configured.")
         self.timeout_seconds = timeout_seconds
@@ -212,7 +341,12 @@ class MCPClient:
         return await asyncio.to_thread(exchange)
 
     @asynccontextmanager
-    async def _session(self, user_token: str) -> AsyncIterator[Any]:
+    async def _session(
+        self,
+        user_token: str,
+        *,
+        execution_context: TrustedExecutionTransportContext | None = None,
+    ) -> AsyncIterator[Any]:
         _validate_token(user_token)
         try:
             from mcp import ClientSession
@@ -222,10 +356,23 @@ class MCPClient:
             raise MCPConfigurationError("MCP SDK is unavailable. Install backend requirements.") from None
 
         timeout = httpx2.Timeout(self.timeout_seconds, connect=min(self.timeout_seconds, 3.0))
-        http_client = create_mcp_http_client(
-            headers={"Authorization": f"Bearer {user_token}"},
-            timeout=timeout,
-        )
+        headers = {"Authorization": f"Bearer {user_token}"}
+        if execution_context is not None:
+            # This client is private to one authorized invocation. The SDK's
+            # supported per-message metadata adds the grant only to tools/call;
+            # this response hook also rejects redirects before SDK same-origin
+            # redirect handling can resend that sensitive header.
+            http_client = httpx2.AsyncClient(
+                headers=headers,
+                timeout=timeout,
+                auth=_ExecutionGrantAuth(self.server_url, execution_context),
+                event_hooks={"response": [_reject_sensitive_redirect]},
+            )
+        else:
+            http_client = create_mcp_http_client(
+                headers=headers,
+                timeout=timeout,
+            )
         try:
             async with http_client:
                 async with streamable_http_client(self.server_url, http_client=http_client) as streams:
@@ -260,15 +407,39 @@ class MCPClient:
         return tools
 
     async def call_tool(
-        self, *, tool_name: str, arguments: dict[str, Any], user_token: str
+        self,
+        *,
+        tool_name: str,
+        arguments: dict[str, Any],
+        user_token: str,
+        execution_context: TrustedExecutionTransportContext | None = None,
     ) -> Any:
         if tool_name not in ALLOWED_TOOL_NAMES:
             raise MCPToolValidationError("Tool is not allowed.")
+        _validate_token(user_token)
+        if execution_context is not None:
+            if not isinstance(execution_context, TrustedExecutionTransportContext):
+                raise MCPToolValidationError("Execution transport context is invalid.")
+            if not isinstance(arguments, dict):
+                raise MCPToolValidationError("Tool arguments are invalid.")
+            if execution_context.operation != tool_name:
+                raise MCPToolValidationError("Execution transport operation does not match tool.")
+            if tool_name == "cancel_order" and arguments.get("order_id") != execution_context.target_order_id:
+                raise MCPToolValidationError("Execution transport target does not match tool.")
+            if not hmac.compare_digest(user_token, execution_context.delegated_mcp_credential):
+                raise MCPAuthenticationError("Execution transport credential does not match MCP access.")
         tools = await self.discover_tools(user_token=user_token)
         tool = next(item for item in tools if item.name == tool_name)
         _validate_arguments(tool, arguments)
         try:
-            async with self._session(user_token) as session:
+            if execution_context is None:
+                session_context = self._session(user_token)
+            else:
+                session_context = self._session(
+                    user_token,
+                    execution_context=execution_context,
+                )
+            async with session_context as session:
                 result = await asyncio.wait_for(
                     session.call_tool(tool_name, arguments), timeout=self.timeout_seconds
                 )

@@ -1,9 +1,11 @@
 from datetime import timedelta
 from decimal import Decimal
+from types import SimpleNamespace
 from unittest.mock import patch
 
 import pytest
 from django.contrib.auth import get_user_model
+from django.conf import settings
 from django.core.management import call_command
 from django.test import override_settings
 from django.utils import timezone
@@ -12,7 +14,16 @@ from rest_framework.test import APIClient
 from cart.models import Cart, CartItem
 from menu.models import Dish
 from orders.models import Order, OrderConfirmation, OrderItem
-from orders.services import advance_due_orders
+from orders.services import (
+    OrderRuleViolation,
+    advance_due_orders,
+    build_order_preview,
+    cancel_order as cancel_order_service,
+    create_order_confirmation,
+    place_confirmed_order,
+    serialize_order_preview,
+)
+from orders.serializers import OrderSerializer
 from restaurants.models import Restaurant
 
 
@@ -68,19 +79,40 @@ def auth_client(user: User) -> APIClient:
 
 
 def preview_order(client: APIClient, *, approve_high_value: bool = False):
-    return client.post(
-        "/api/orders/preview/",
-        {"approve_high_value": approve_high_value},
-        format="json",
+    user = client.handler._force_user
+    try:
+        snapshot = build_order_preview(user)
+    except OrderRuleViolation as exc:
+        return SimpleNamespace(status_code=400, data={"detail": str(exc)})
+    approval_required = snapshot.total > settings.ORDER_HIGH_VALUE_THRESHOLD
+    confirmation_id = None
+    expires_at = None
+    if not approval_required:
+        confirmation_id, confirmation = create_order_confirmation(
+            user,
+            snapshot,
+            high_value_approved=False,
+        )
+        expires_at = confirmation.expires_at
+    return SimpleNamespace(
+        status_code=200,
+        data={
+            "approval_required": approval_required,
+            "high_value_approved": False,
+            "preview_fingerprint": snapshot.fingerprint,
+            "confirmation_id": confirmation_id,
+            "expires_at": expires_at,
+            "preview": serialize_order_preview(snapshot),
+        },
     )
 
 
 def place_order(client: APIClient, confirmation_id: str):
-    return client.post(
-        "/api/orders/place/",
-        {"confirmation_id": confirmation_id},
-        format="json",
-    )
+    try:
+        order = place_confirmed_order(client.handler._force_user, confirmation_id)
+    except OrderRuleViolation as exc:
+        return SimpleNamespace(status_code=400, data={"detail": str(exc)})
+    return SimpleNamespace(status_code=201, data=OrderSerializer(order).data)
 
 
 @pytest.mark.django_db
@@ -315,10 +347,8 @@ def test_high_value_preview_requires_explicit_second_approval() -> None:
     assert first.data["approval_required"] is True
     assert first.data["high_value_approved"] is False
     assert first.data["confirmation_id"] is None
-    assert approved.data["approval_required"] is True
-    assert approved.data["high_value_approved"] is True
-    assert approved.data["confirmation_id"]
-    assert OrderConfirmation.objects.get(user=user).high_value_approved is True
+    assert approved.status_code == 409
+    assert OrderConfirmation.objects.count() == 0
 
 
 @pytest.mark.django_db
@@ -338,8 +368,7 @@ def test_high_value_approval_cannot_be_reused_after_cart_changes() -> None:
         format="json",
     )
 
-    assert response.status_code == 400
-    assert "preview_fingerprint" in response.data
+    assert response.status_code == 409
     assert OrderConfirmation.objects.count() == 0
 
 
@@ -437,17 +466,14 @@ def test_user_can_cancel_only_placed_or_accepted_orders() -> None:
         delivery_fee=Decimal("0.00"),
         total=Decimal("10.00"),
     )
-    client = auth_client(user)
-    other_client = auth_client(make_user("cancel-other"))
-
-    cancelled = client.post(f"/api/orders/{cancellable.pk}/cancel/")
-    denied = client.post(f"/api/orders/{too_late.pk}/cancel/")
-    cross_user = other_client.post(f"/api/orders/{cancellable.pk}/cancel/")
-
-    assert cancelled.status_code == 200
-    assert cancelled.data["status"] == Order.Status.CANCELLED
-    assert denied.status_code == 400
-    assert cross_user.status_code == 404
+    cancelled = cancel_order_service(user, cancellable.pk)
+    assert cancelled.status == Order.Status.CANCELLED
+    with pytest.raises(OrderRuleViolation):
+        cancel_order_service(user, too_late.pk)
+    with pytest.raises(OrderRuleViolation):
+        cancel_order_service(make_user("cancel-other"), cancellable.pk)
+    legacy = auth_client(user).post(f"/api/orders/{too_late.pk}/cancel/")
+    assert legacy.status_code == 409
 
 
 @pytest.mark.django_db

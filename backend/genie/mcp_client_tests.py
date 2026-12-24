@@ -17,17 +17,37 @@ from genie.mcp_client import (
     MCPTool,
     MCPToolExecutionError,
     MCPToolValidationError,
+    TrustedExecutionTransportContext,
+    _ExecutionGrantAuth,
     TOOL_ACCESS,
     _validated_django_api_origin,
+    _normalize_tool,
     _validate_arguments,
     to_gemini_declarations,
 )
 
 
 def fake_tools():
-    return [SimpleNamespace(name=name, description=f"Description {name}", inputSchema={
-        "type": "object", "properties": {}, "required": [],
-    }) for name in sorted(ALLOWED_TOOL_NAMES)]
+    result = []
+    for name in sorted(ALLOWED_TOOL_NAMES):
+        properties = {}
+        required = []
+        if name == "place_order":
+            properties = {"confirmation_id": {"type": "string"}}
+            required = ["confirmation_id"]
+        elif name == "cancel_order":
+            properties = {"order_id": {"type": "integer"}}
+            required = ["order_id"]
+        result.append(SimpleNamespace(
+            name=name,
+            description=f"Description {name}",
+            inputSchema={"type": "object", "properties": properties, "required": required},
+        ))
+    return result
+
+
+def normalized_fake_tools():
+    return [_normalize_tool(tool) for tool in fake_tools()]
 
 
 @contextmanager
@@ -184,8 +204,14 @@ class MCPClientTests(SimpleTestCase):
         self.assertEqual(TOOL_ACCESS["cancel_order"], "consequential")
 
     def test_server_url_environment_override(self):
-        with patch.dict("os.environ", {"MCP_SERVER_URL": "http://example.test/mcp"}):
-            self.assertEqual(MCPClient().server_url, "http://example.test/mcp")
+        with patch.dict("os.environ", {"MCP_SERVER_URL": "https://mcp.example.test/mcp"}):
+            self.assertEqual(MCPClient().server_url, "https://mcp.example.test/mcp")
+        with self.assertRaises(MCPConfigurationError):
+            MCPClient(server_url="http://mcp.example.test/mcp")
+        self.assertEqual(
+            MCPClient(server_url="http://localhost:8001/mcp").server_url,
+            "http://localhost:8001/mcp",
+        )
 
     def test_discovery_returns_all_eight_allowlisted_tools(self):
         client = MCPClient()
@@ -221,6 +247,231 @@ class MCPClientTests(SimpleTestCase):
         value = asyncio.run(client.call_tool(tool_name="view_cart", arguments={}, user_token="user-a"))
         self.assertEqual(value, {"ok": True})
         session.call_tool.assert_awaited_once_with("view_cart", {})
+
+    def test_execution_context_headers_are_scoped_to_one_tools_call(self):
+        client = MCPClient()
+        grant = "g" * 43
+        context = TrustedExecutionTransportContext(
+            execution_grant=grant,
+            delegated_mcp_credential="delegated-mcp-token",
+            conversation_id=17,
+            pending_action_id=29,
+            operation="place_order",
+        )
+        sent = []
+        session = SimpleNamespace(
+            call_tool=AsyncMock(
+                return_value=SimpleNamespace(isError=False, structuredContent={"order_id": 55})
+            ),
+        )
+
+        async def discovery(*, user_token):
+            self.assertEqual(user_token, "delegated-mcp-token")
+            return normalized_fake_tools()
+
+        @asynccontextmanager
+        async def session_context(user_token, *, execution_context=None):
+            sent.append((user_token, execution_context))
+            yield session
+
+        client.discover_tools = discovery
+        client._session = session_context
+        result = asyncio.run(
+            client.call_tool(
+                tool_name="place_order",
+                arguments={"confirmation_id": "synthetic-confirmation-reference"},
+                user_token="delegated-mcp-token",
+                execution_context=context,
+            )
+        )
+
+        self.assertEqual(result, {"order_id": 55})
+        self.assertEqual(sent, [("delegated-mcp-token", context)])
+        session.call_tool.assert_awaited_once_with(
+            "place_order", {"confirmation_id": "synthetic-confirmation-reference"}
+        )
+        self.assertNotIn(grant, repr(context))
+
+    def test_execution_context_rejects_application_token_and_tool_binding_mismatch(self):
+        client = MCPClient()
+        context = TrustedExecutionTransportContext(
+            execution_grant="g" * 43,
+            delegated_mcp_credential="delegated-mcp-token",
+            conversation_id=17,
+            pending_action_id=29,
+            operation="cancel_order",
+            target_order_id=91,
+        )
+        with self.assertRaises(MCPAuthenticationError):
+            asyncio.run(
+                client.call_tool(
+                    tool_name="cancel_order",
+                    arguments={"order_id": 91},
+                    user_token="application-token",
+                    execution_context=context,
+                )
+            )
+        with self.assertRaises(MCPToolValidationError):
+            asyncio.run(
+                client.call_tool(
+                    tool_name="place_order",
+                    arguments={"confirmation_id": "x"},
+                    user_token="delegated-mcp-token",
+                    execution_context=context,
+                )
+            )
+
+    def test_grant_contexts_are_isolated_across_concurrent_calls(self):
+        client = MCPClient()
+        sent_headers = []
+
+        async def discovery(*, user_token):
+            return normalized_fake_tools()
+
+        class DummySession:
+            def __init__(self, execution_context):
+                self.execution_context = execution_context
+
+            async def call_tool(self, _name, _arguments):
+                sent_headers.append(self.execution_context.request_headers())
+                return SimpleNamespace(isError=False, structuredContent={"ok": True})
+
+        @asynccontextmanager
+        async def session_context(_user_token, *, execution_context=None):
+            self.assertIsNotNone(execution_context)
+            yield DummySession(execution_context)
+
+        client.discover_tools = discovery
+        client._session = session_context
+
+        async def concurrent_calls():
+            calls = []
+            for grant, conversation_id, action_id in (("a" * 43, 10, 100), ("b" * 43, 20, 200)):
+                context = TrustedExecutionTransportContext(
+                    execution_grant=grant,
+                    delegated_mcp_credential="delegated-mcp-token",
+                    conversation_id=conversation_id,
+                    pending_action_id=action_id,
+                    operation="place_order",
+                )
+                calls.append(
+                    client.call_tool(
+                        tool_name="place_order",
+                        arguments={"confirmation_id": "model-argument"},
+                        user_token="delegated-mcp-token",
+                        execution_context=context,
+                    )
+                )
+            return await asyncio.gather(*calls)
+
+        self.assertEqual(asyncio.run(concurrent_calls()), [{"ok": True}, {"ok": True}])
+        self.assertEqual(
+            [headers["X-Twiggy-Execution-Grant"] for headers in sent_headers],
+            ["a" * 43, "b" * 43],
+        )
+        self.assertEqual(
+            [headers["X-Twiggy-Conversation-ID"] for headers in sent_headers],
+            ["10", "20"],
+        )
+
+    def test_sensitive_redirect_response_is_rejected_without_location_disclosure(self):
+        from genie.mcp_client import _reject_sensitive_redirect
+
+        response = SimpleNamespace(status_code=307, headers={"location": "https://bad.example/secret"})
+        with self.assertRaises(MCPConnectionError) as caught:
+            asyncio.run(_reject_sensitive_redirect(response))
+        self.assertNotIn("bad.example", str(caught.exception))
+
+    def test_httpx2_auth_flow_attaches_grant_only_to_matching_tools_call(self):
+        import httpx2
+
+        context = TrustedExecutionTransportContext(
+            execution_grant="j" * 43,
+            delegated_mcp_credential="delegated-mcp-token",
+            conversation_id=42,
+            pending_action_id=84,
+            operation="cancel_order",
+            target_order_id=96,
+        )
+        seen = []
+
+        async def handler(request):
+            seen.append((request.url.path, request.headers.get("x-twiggy-execution-grant")))
+            return httpx2.Response(200, json={"ok": True})
+
+        async def run():
+            async with httpx2.AsyncClient(
+                transport=httpx2.MockTransport(handler),
+                base_url="http://127.0.0.1:8001",
+                auth=_ExecutionGrantAuth("http://127.0.0.1:8001/mcp", context),
+                headers={"Authorization": "Bearer delegated-mcp-token"},
+            ) as client:
+                await client.post("/mcp", json={"method": "initialize", "params": {}})
+                await client.post("/mcp", json={"method": "tools/list", "params": {}})
+                await client.post(
+                    "/mcp",
+                    json={
+                        "method": "tools/call",
+                        "params": {"name": "cancel_order", "arguments": {"order_id": 96}},
+                    },
+                )
+                await client.post(
+                    "/mcp",
+                    json={
+                        "method": "tools/call",
+                        "params": {"name": "view_cart", "arguments": {}},
+                    },
+                )
+
+        asyncio.run(run())
+        self.assertEqual(
+            seen,
+            [
+                ("/mcp", None),
+                ("/mcp", None),
+                ("/mcp", "j" * 43),
+                ("/mcp", None),
+            ],
+        )
+
+    def test_sensitive_execution_redirect_is_rejected_before_any_second_request(self):
+        import httpx2
+        from genie.mcp_client import _reject_sensitive_redirect
+
+        seen = []
+        context = TrustedExecutionTransportContext(
+            execution_grant="k" * 43,
+            delegated_mcp_credential="delegated-mcp-token",
+            conversation_id=42,
+            pending_action_id=84,
+            operation="place_order",
+        )
+
+        async def handler(request):
+            seen.append(request)
+            return httpx2.Response(307, headers={"Location": "http://127.0.0.1:8002/collect"})
+
+        async def run():
+            async with httpx2.AsyncClient(
+                transport=httpx2.MockTransport(handler),
+                base_url="http://127.0.0.1:8001",
+                follow_redirects=True,
+                auth=_ExecutionGrantAuth("http://127.0.0.1:8001/mcp", context),
+                headers={"Authorization": "Bearer delegated-mcp-token"},
+                event_hooks={"response": [_reject_sensitive_redirect]},
+            ) as client:
+                await client.post(
+                    "/mcp",
+                    json={
+                        "method": "tools/call",
+                        "params": {"name": "place_order", "arguments": {}},
+                    },
+                )
+
+        with self.assertRaises(MCPConnectionError):
+            asyncio.run(run())
+        self.assertEqual(len(seen), 1)
+        self.assertEqual(seen[0].headers["X-Twiggy-Execution-Grant"], "k" * 43)
 
     def test_invalid_arguments_rejected(self):
         tool = MCPTool("get_menu", "menu", {

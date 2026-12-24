@@ -70,6 +70,7 @@ class PendingAction(models.Model):
             "Awaiting high-value approval",
         )
         AWAITING_CONFIRMATION = "AWAITING_CONFIRMATION", "Awaiting confirmation"
+        EXECUTION_AUTHORIZED = "EXECUTION_AUTHORIZED", "Execution authorized"
         COMPLETED = "COMPLETED", "Completed"
         INVALIDATED = "INVALIDATED", "Invalidated"
         EXPIRED = "EXPIRED", "Expired"
@@ -113,6 +114,15 @@ class PendingAction(models.Model):
     )
     high_value_approval_required = models.BooleanField(default=False)
     high_value_approved_at = models.DateTimeField(null=True, blank=True)
+    execution_grant_hash = models.CharField(max_length=64, null=True, blank=True, unique=True)
+    execution_grant_operation = models.CharField(
+        max_length=16,
+        choices=(("place_order", "Place order"), ("cancel_order", "Cancel order")),
+        null=True,
+        blank=True,
+    )
+    execution_grant_expires_at = models.DateTimeField(null=True, blank=True)
+    execution_grant_consumed_at = models.DateTimeField(null=True, blank=True)
     target_order = models.ForeignKey(
         "orders.Order",
         on_delete=models.PROTECT,
@@ -150,6 +160,7 @@ class PendingAction(models.Model):
                     status__in=(
                         "AWAITING_HIGH_VALUE_APPROVAL",
                         "AWAITING_CONFIRMATION",
+                        "EXECUTION_AUTHORIZED",
                         "COMPLETED",
                         "INVALIDATED",
                         "EXPIRED",
@@ -210,6 +221,110 @@ class PendingAction(models.Model):
             models.CheckConstraint(
                 condition=Q(completed_at__isnull=True) | Q(status="COMPLETED"),
                 name="pending_completed_at_status",
+            ),
+            models.CheckConstraint(
+                condition=(
+                    Q(
+                        execution_grant_hash__isnull=True,
+                        execution_grant_operation__isnull=True,
+                        execution_grant_expires_at__isnull=True,
+                    )
+                    | Q(
+                        execution_grant_hash__isnull=False,
+                        execution_grant_operation__isnull=False,
+                        execution_grant_expires_at__isnull=False,
+                    )
+                ),
+                name="pending_grant_metadata_together",
+            ),
+            models.CheckConstraint(
+                condition=(
+                    Q(execution_grant_consumed_at__isnull=True)
+                    | Q(
+                        execution_grant_hash__isnull=False,
+                        execution_grant_operation__isnull=False,
+                        execution_grant_expires_at__isnull=False,
+                    )
+                ),
+                name="pending_grant_consumption_has_grant",
+            ),
+            models.CheckConstraint(
+                condition=(
+                    ~Q(status="EXECUTION_AUTHORIZED")
+                    | Q(
+                        execution_grant_hash__isnull=False,
+                        execution_grant_operation__isnull=False,
+                        execution_grant_expires_at__isnull=False,
+                        execution_grant_consumed_at__isnull=True,
+                    )
+                ),
+                name="pending_authorized_grant_valid",
+            ),
+            models.CheckConstraint(
+                condition=(
+                    Q(execution_grant_operation__isnull=True)
+                    | Q(
+                        action_type="ORDER_PLACEMENT",
+                        execution_grant_operation="place_order",
+                    )
+                    | Q(
+                        action_type="ORDER_CANCELLATION",
+                        execution_grant_operation="cancel_order",
+                    )
+                ),
+                name="pending_grant_operation_matches",
+            ),
+            models.CheckConstraint(
+                condition=(
+                    Q(execution_grant_expires_at__isnull=True)
+                    | Q(execution_grant_expires_at__lte=F("expires_at"))
+                ),
+                name="pending_grant_expires_with_action",
+            ),
+            models.CheckConstraint(
+                condition=(
+                    Q(execution_grant_hash__isnull=True)
+                    | Q(execution_grant_hash__regex=r"\A[0-9a-f]{64}\Z")
+                ),
+                name="pending_grant_hash_sha256_valid",
+            ),
+            models.CheckConstraint(
+                condition=(
+                    Q(execution_grant_consumed_at__isnull=True)
+                    | Q(status="COMPLETED")
+                ),
+                name="pending_consumed_grant_completed",
+            ),
+            models.CheckConstraint(
+                condition=(
+                    ~Q(status="COMPLETED")
+                    | Q(execution_grant_hash__isnull=True)
+                    | Q(execution_grant_consumed_at__isnull=False)
+                ),
+                name="pending_completed_grant_consumed",
+            ),
+            models.CheckConstraint(
+                condition=(
+                    ~Q(
+                        status__in=(
+                            "AWAITING_HIGH_VALUE_APPROVAL",
+                            "AWAITING_CONFIRMATION",
+                        )
+                    )
+                    | Q(execution_grant_hash__isnull=True)
+                ),
+                name="pending_unconfirmed_has_no_grant",
+            ),
+            models.CheckConstraint(
+                condition=(
+                    ~Q(
+                        action_type="ORDER_PLACEMENT",
+                        high_value_approval_required=True,
+                        status="EXECUTION_AUTHORIZED",
+                    )
+                    | Q(high_value_approved_at__isnull=False)
+                ),
+                name="pending_high_value_grant_approved",
             ),
         ]
 

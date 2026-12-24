@@ -1,6 +1,9 @@
 from typing import Any
+from urllib.parse import urlsplit
 
 import httpx
+
+from execution_transport import MCPExecutionRequestContext
 
 
 class CommerceAPIError(Exception):
@@ -27,12 +30,112 @@ class DjangoCommerceClient:
         client: httpx.AsyncClient | None = None,
         timeout_seconds: float = 10,
     ) -> None:
+        self._django_api_base_url = django_api_base_url.rstrip("/")
         self._client = client or httpx.AsyncClient(
-            base_url=django_api_base_url.rstrip("/"),
+            base_url=self._django_api_base_url,
             timeout=httpx.Timeout(timeout_seconds, connect=min(timeout_seconds, 3)),
             follow_redirects=False,
         )
         self._owns_client = client is None
+
+    def _validate_execution_origin(self) -> None:
+        try:
+            parsed = urlsplit(self._django_api_base_url)
+            hostname = parsed.hostname
+            _port = parsed.port
+        except ValueError:
+            raise CommerceAPIError(
+                "insecure_execution_origin",
+                "Django execution endpoint origin is invalid or insecure.",
+            ) from None
+
+        if (
+            parsed.scheme.lower() not in {"http", "https"}
+            or not parsed.netloc
+            or not hostname
+            or parsed.username is not None
+            or parsed.password is not None
+            or parsed.query
+            or parsed.fragment
+            or parsed.netloc.endswith(":")
+            or (
+                parsed.scheme.lower() == "http"
+                and hostname.lower() not in {"localhost", "127.0.0.1", "::1"}
+            )
+        ):
+            raise CommerceAPIError(
+                "insecure_execution_origin",
+                "Django execution endpoint origin is invalid or insecure.",
+            ) from None
+
+    async def execute_authorized_operation(
+        self,
+        *,
+        access_token: str,
+        execution_context: MCPExecutionRequestContext,
+    ) -> Any:
+        """Call Django's exact execution route once with a request-scoped grant."""
+        if (
+            not isinstance(access_token, str)
+            or not access_token.strip()
+            or any(character.isspace() for character in access_token)
+            or not isinstance(execution_context, MCPExecutionRequestContext)
+        ):
+            raise CommerceAPIError(
+                "invalid_execution_context",
+                "Authorized Django operation could not be completed.",
+            ) from None
+        self._validate_execution_origin()
+
+        path = (
+            f"/api/mcp/conversations/{execution_context.conversation_id}/"
+            f"pending-actions/{execution_context.pending_action_id}/execute/"
+        )
+        body: dict[str, Any] = {"operation": execution_context.operation}
+        if execution_context.target_order_id is not None:
+            body["target_order_id"] = execution_context.target_order_id
+        try:
+            response = await self._client.request(
+                "POST",
+                path,
+                headers={
+                    "Authorization": f"Bearer {access_token}",
+                    "X-Twiggy-Execution-Grant": execution_context.execution_grant,
+                },
+                json=body,
+                follow_redirects=False,
+            )
+        except httpx.TimeoutException:
+            raise CommerceAPIError(
+                "backend_timeout",
+                "Authorized Django operation timed out.",
+            ) from None
+        except httpx.RequestError:
+            raise CommerceAPIError(
+                "backend_unavailable",
+                "Authorized Django operation could not be completed.",
+            ) from None
+
+        if 300 <= response.status_code < 400:
+            raise CommerceAPIError(
+                "backend_redirect_rejected",
+                "Django execution endpoint redirects are not accepted.",
+                status_code=response.status_code,
+            )
+        if not response.is_success:
+            raise CommerceAPIError(
+                "backend_execution_rejected",
+                "Django rejected the authorized operation.",
+                status_code=response.status_code,
+            )
+        try:
+            return response.json()
+        except ValueError:
+            raise CommerceAPIError(
+                "invalid_backend_response",
+                "Django returned an invalid execution response.",
+                status_code=response.status_code,
+            ) from None
 
     async def request(
         self,

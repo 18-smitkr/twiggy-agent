@@ -1,5 +1,8 @@
 from datetime import timedelta
 from decimal import Decimal
+import importlib.util
+from pathlib import Path
+import sys
 from unittest.mock import AsyncMock, patch
 
 import pytest
@@ -13,9 +16,12 @@ from rest_framework_simplejwt.tokens import AccessToken
 from cart.models import Cart, CartItem
 from conversations.models import Conversation, Message, PendingAction
 from conversations.services import (
+    ValidatedExecutionCredentialContext,
     create_order_cancellation_pending_action,
     create_order_placement_pending_action,
+    issue_execution_grant,
     record_high_value_approval,
+    revoke_execution_grant,
 )
 from genie.agent import AgentOutcome
 from menu.models import Dish
@@ -41,6 +47,30 @@ def authenticated_client(user):
     token = str(access)
     client.credentials(HTTP_AUTHORIZATION=f"Bearer {token}")
     return client, token
+
+
+def mcp_authenticated_client(user, *, expired=False):
+    client = APIClient()
+    access = AccessToken.for_user(user)
+    access["credential_purpose"] = "mcp"
+    if expired:
+        access["exp"] = int(timezone.now().timestamp()) - 10
+    client.credentials(HTTP_AUTHORIZATION=f"Bearer {access}")
+    return client, str(access)
+
+
+def issue_api_execution_grant(user, conversation, action):
+    now = timezone.now()
+    return issue_execution_grant(
+        user,
+        conversation,
+        action,
+        credential_context=ValidatedExecutionCredentialContext(
+            user_id=user.pk,
+            parent_application_expires_at=now + timedelta(minutes=10),
+            delegated_mcp_expires_at=now + timedelta(minutes=5),
+        ),
+    )
 
 
 @pytest.mark.django_db
@@ -1375,3 +1405,647 @@ def test_cancellation_confirmation_rejects_expired_stale_and_wrong_type_actions(
     placement = create_order_placement_pending_action(user, conversation)
     response = client.post(cancellation_confirmation_url(conversation, placement), {}, format="json")
     assert response.status_code == 409
+
+
+def execution_url(conversation, action):
+    return (
+        f"/api/mcp/conversations/{conversation.pk}/pending-actions/"
+        f"{action.pk}/execute/"
+    )
+
+
+def post_execution(client, conversation, action, credential, payload):
+    return client.post(
+        execution_url(conversation, action),
+        payload,
+        format="json",
+        HTTP_X_TWIGGY_EXECUTION_GRANT=credential,
+    )
+
+
+@pytest.mark.django_db
+def test_mcp_execution_api_places_low_value_order_and_hides_credentials():
+    user = make_user("mcp-exec-low")
+    conversation = Conversation.objects.create(user=user, title="Execution")
+    add_cart_item(user)
+    action = create_order_placement_pending_action(user, conversation)
+    grant = issue_api_execution_grant(user, conversation, action)
+    client, mcp_token = mcp_authenticated_client(user)
+
+    response = post_execution(
+        client, conversation, action, grant.credential, {"operation": "place_order"}
+    )
+
+    assert response.status_code == 201
+    action.refresh_from_db()
+    confirmation = OrderConfirmation.objects.get(user=user)
+    assert action.status == PendingAction.Status.COMPLETED
+    assert action.execution_grant_consumed_at is not None
+    assert action.result_order_id == response.data["order"]["id"]
+    assert confirmation.consumed_at is not None
+    assert not CartItem.objects.filter(cart__user=user).exists()
+    response_text = str(response.data)
+    assert grant.credential not in response_text
+    assert mcp_token not in response_text
+    assert confirmation.confirmation_token_hash not in response_text
+    assert action.execution_grant_hash not in response_text
+
+
+@pytest.mark.django_db
+@override_settings(ORDER_HIGH_VALUE_THRESHOLD=Decimal("40.00"))
+def test_mcp_execution_api_requires_and_preserves_high_value_approval():
+    user = make_user("mcp-exec-high")
+    conversation = Conversation.objects.create(user=user, title="Execution")
+    add_cart_item(user)
+    action = create_order_placement_pending_action(user, conversation)
+    assert action.status == PendingAction.Status.AWAITING_HIGH_VALUE_APPROVAL
+    action = record_high_value_approval(user, conversation, action)
+    grant = issue_api_execution_grant(user, conversation, action)
+    client, _token = mcp_authenticated_client(user)
+
+    response = post_execution(
+        client, conversation, action, grant.credential, {"operation": "place_order"}
+    )
+
+    assert response.status_code == 201
+    action.refresh_from_db()
+    assert action.status == PendingAction.Status.COMPLETED
+    assert action.high_value_approved_at is not None
+    assert Order.objects.count() == 1
+
+
+@pytest.mark.django_db
+def test_mcp_execution_api_cancels_only_authorized_order():
+    user = make_user("mcp-exec-cancel")
+    conversation = Conversation.objects.create(user=user, title="Execution")
+    order = make_api_order(user, Order.Status.ACCEPTED)
+    action = create_order_cancellation_pending_action(user, conversation, order)
+    grant = issue_api_execution_grant(user, conversation, action)
+    client, _token = mcp_authenticated_client(user)
+
+    response = post_execution(
+        client,
+        conversation,
+        action,
+        grant.credential,
+        {"operation": "cancel_order", "target_order_id": order.pk},
+    )
+
+    assert response.status_code == 200
+    action.refresh_from_db()
+    order.refresh_from_db()
+    assert action.status == PendingAction.Status.COMPLETED
+    assert action.execution_grant_consumed_at is not None
+    assert action.result_order_id is None
+    assert order.status == Order.Status.CANCELLED
+
+
+@pytest.mark.django_db
+def test_mcp_execution_api_requires_mcp_purpose_and_keeps_legacy_routes_denied():
+    user = make_user("mcp-exec-purpose")
+    conversation = Conversation.objects.create(user=user, title="Execution")
+    add_cart_item(user)
+    action = create_order_placement_pending_action(user, conversation)
+    grant = issue_api_execution_grant(user, conversation, action)
+    app_client, _app_token = authenticated_client(user)
+    mcp_client, _mcp_token = mcp_authenticated_client(user)
+
+    app_response = post_execution(
+        app_client, conversation, action, grant.credential, {"operation": "place_order"}
+    )
+    anonymous_response = APIClient().post(
+        execution_url(conversation, action),
+        {"operation": "place_order"},
+        format="json",
+        HTTP_X_TWIGGY_EXECUTION_GRANT=grant.credential,
+    )
+    legacy_preview = mcp_client.post("/api/orders/preview/", {}, format="json")
+    legacy_place = mcp_client.post("/api/orders/place/", {}, format="json")
+
+    assert app_response.status_code == 403
+    assert anonymous_response.status_code == 401
+    assert legacy_preview.status_code == 403
+    assert legacy_place.status_code == 403
+    action.refresh_from_db()
+    assert action.status == PendingAction.Status.EXECUTION_AUTHORIZED
+    assert Order.objects.count() == 0
+
+
+@pytest.mark.django_db
+@pytest.mark.parametrize(
+    "header_value,case",
+    (
+        (None, "missing"),
+        ("", "empty"),
+        ("short", "short"),
+        ("a" * 43 + "!", "invalid-character"),
+        ("a" * 43 + "," + "b" * 43, "ambiguous"),
+    ),
+)
+def test_mcp_execution_api_rejects_missing_or_malformed_header(header_value, case):
+    user = make_user(f"mcp-exec-header-{case}")
+    conversation = Conversation.objects.create(user=user, title="Execution")
+    add_cart_item(user)
+    action = create_order_placement_pending_action(user, conversation)
+    grant = issue_api_execution_grant(user, conversation, action)
+    client, _token = mcp_authenticated_client(user)
+    header = {} if header_value is None else {"HTTP_X_TWIGGY_EXECUTION_GRANT": header_value}
+
+    response = client.post(
+        execution_url(conversation, action),
+        {"operation": "place_order"},
+        format="json",
+        **header,
+    )
+
+    assert response.status_code == 400
+    assert grant.credential not in str(response.data)
+    action.refresh_from_db()
+    assert action.status == PendingAction.Status.EXECUTION_AUTHORIZED
+    assert Order.objects.count() == 0
+
+
+@pytest.mark.django_db
+def test_mcp_execution_api_rejects_wrong_grant_operation_and_body_grants():
+    user = make_user("mcp-exec-wrong-op")
+    conversation = Conversation.objects.create(user=user, title="Execution")
+    add_cart_item(user)
+    action = create_order_placement_pending_action(user, conversation)
+    grant = issue_api_execution_grant(user, conversation, action)
+    client, _token = mcp_authenticated_client(user)
+
+    wrong_grant = post_execution(
+        client, conversation, action, "z" * 43, {"operation": "place_order"}
+    )
+    wrong_operation = post_execution(
+        client,
+        conversation,
+        action,
+        grant.credential,
+        {"operation": "cancel_order", "target_order_id": 999},
+    )
+    body_grant = post_execution(
+        client,
+        conversation,
+        action,
+        grant.credential,
+        {"operation": "place_order", "execution_grant": grant.credential},
+    )
+    query_grant = client.post(
+        f"{execution_url(conversation, action)}?execution_grant={grant.credential}",
+        {"operation": "place_order"},
+        format="json",
+    )
+
+    assert wrong_grant.status_code == 409
+    assert wrong_operation.status_code == 409
+    assert body_grant.status_code == 400
+    assert query_grant.status_code == 400
+    action.refresh_from_db()
+    assert action.status == PendingAction.Status.EXECUTION_AUTHORIZED
+    assert action.execution_grant_consumed_at is None
+    assert Order.objects.count() == 0
+
+
+@pytest.mark.django_db
+def test_mcp_execution_api_hides_cross_user_and_cross_conversation_actions():
+    owner = make_user("mcp-exec-owner")
+    other = make_user("mcp-exec-other")
+    owner_conversation = Conversation.objects.create(user=owner, title="Owner")
+    other_conversation = Conversation.objects.create(user=other, title="Other")
+    add_cart_item(owner)
+    owner_action = create_order_placement_pending_action(owner, owner_conversation)
+    owner_grant = issue_api_execution_grant(owner, owner_conversation, owner_action)
+    add_cart_item(other)
+    other_action = create_order_placement_pending_action(other, other_conversation)
+    other_grant = issue_api_execution_grant(other, other_conversation, other_action)
+    client, _token = mcp_authenticated_client(owner)
+
+    foreign_conversation = client.post(
+        execution_url(other_conversation, other_action),
+        {"operation": "place_order"},
+        format="json",
+        HTTP_X_TWIGGY_EXECUTION_GRANT=other_grant.credential,
+    )
+    foreign_action = client.post(
+        f"/api/mcp/conversations/{owner_conversation.pk}/pending-actions/"
+        f"{other_action.pk}/execute/",
+        {"operation": "place_order"},
+        format="json",
+        HTTP_X_TWIGGY_EXECUTION_GRANT=other_grant.credential,
+    )
+
+    assert foreign_conversation.status_code == 404
+    assert foreign_action.status_code == 404
+    owner_action.refresh_from_db()
+    other_action.refresh_from_db()
+    assert owner_action.status == PendingAction.Status.EXECUTION_AUTHORIZED
+    assert other_action.status == PendingAction.Status.EXECUTION_AUTHORIZED
+    assert owner_grant.credential not in str(foreign_conversation.data)
+
+
+@pytest.mark.django_db
+def test_mcp_execution_api_rejects_expired_credentials_expired_grants_and_revocation():
+    user = make_user("mcp-exec-expiry-revoke")
+    conversation = Conversation.objects.create(user=user, title="Execution")
+    add_cart_item(user)
+    action = create_order_placement_pending_action(user, conversation)
+    grant = issue_api_execution_grant(user, conversation, action)
+    expired_client, _expired_token = mcp_authenticated_client(user, expired=True)
+    expired_credential = post_execution(
+        expired_client, conversation, action, grant.credential, {"operation": "place_order"}
+    )
+    assert expired_credential.status_code == 401
+    assert Order.objects.count() == 0
+
+    PendingAction.objects.filter(pk=action.pk).update(
+        execution_grant_expires_at=timezone.now() - timedelta(seconds=1)
+    )
+    client, _token = mcp_authenticated_client(user)
+    expired_grant = post_execution(
+        client, conversation, action, grant.credential, {"operation": "place_order"}
+    )
+    assert expired_grant.status_code == 409
+    action.refresh_from_db()
+    assert action.status == PendingAction.Status.EXPIRED
+
+    action = create_order_placement_pending_action(user, conversation)
+    revoked_grant = issue_api_execution_grant(user, conversation, action)
+    revoke_execution_grant(user, conversation, action)
+    revoked = post_execution(
+        client, conversation, action, revoked_grant.credential, {"operation": "place_order"}
+    )
+    assert revoked.status_code == 409
+    assert revoked_grant.credential not in str(revoked.data)
+    assert Order.objects.count() == 0
+
+
+@pytest.mark.django_db
+def test_mcp_execution_api_checks_cancel_target_and_changed_cart():
+    user = make_user("mcp-exec-changed")
+    conversation = Conversation.objects.create(user=user, title="Execution")
+    order = make_api_order(user, Order.Status.PLACED)
+    action = create_order_cancellation_pending_action(user, conversation, order)
+    grant = issue_api_execution_grant(user, conversation, action)
+    other_order = make_api_order(user, Order.Status.PLACED)
+    client, _token = mcp_authenticated_client(user)
+
+    wrong_target = post_execution(
+        client,
+        conversation,
+        action,
+        grant.credential,
+        {"operation": "cancel_order", "target_order_id": other_order.pk},
+    )
+    assert wrong_target.status_code == 409
+    order.refresh_from_db()
+    action.refresh_from_db()
+    assert order.status == Order.Status.PLACED
+    assert action.status == PendingAction.Status.EXECUTION_AUTHORIZED
+
+    add_cart_item(user)
+    placement = create_order_placement_pending_action(user, conversation)
+    placement_grant = issue_api_execution_grant(user, conversation, placement)
+    CartItem.objects.filter(cart__user=user).update(quantity=3)
+    changed_cart = post_execution(
+        client,
+        conversation,
+        placement,
+        placement_grant.credential,
+        {"operation": "place_order"},
+    )
+    assert changed_cart.status_code == 409
+    placement.refresh_from_db()
+    assert placement.status == PendingAction.Status.INVALIDATED
+    assert Order.objects.count() == 2
+
+
+@pytest.mark.django_db
+def test_mcp_execution_api_allows_only_post_and_rejects_duplicate_execution():
+    user = make_user("mcp-exec-replay")
+    conversation = Conversation.objects.create(user=user, title="Execution")
+    add_cart_item(user)
+    action = create_order_placement_pending_action(user, conversation)
+    grant = issue_api_execution_grant(user, conversation, action)
+    client, _token = mcp_authenticated_client(user)
+
+    get_response = client.get(execution_url(conversation, action))
+    first = post_execution(
+        client, conversation, action, grant.credential, {"operation": "place_order"}
+    )
+    replay = post_execution(
+        client, conversation, action, grant.credential, {"operation": "place_order"}
+    )
+
+    assert get_response.status_code == 403
+    assert first.status_code == 201
+    assert replay.status_code == 409
+    assert Order.objects.count() == 1
+    assert OrderConfirmation.objects.count() == 1
+
+
+def via_mcp_url(conversation, action):
+    return (
+        f"/api/conversations/{conversation.pk}/pending-actions/{action.pk}/"
+        "confirm-via-mcp/"
+    )
+
+
+def _mcp_application_dispatcher(user, conversation, action, *, lose_response=False):
+    mcp_access = AccessToken.for_user(user)
+    mcp_access["credential_purpose"] = "mcp"
+    mcp_token = str(mcp_access)
+    mcp_api, _token = mcp_authenticated_client(user)
+    mcp = AsyncMock()
+    mcp.get_delegated_token = AsyncMock(return_value=mcp_token)
+
+    async def dispatch(**kwargs):
+        context = kwargs["execution_context"]
+        response = await sync_to_async(post_execution, thread_sensitive=True)(
+            mcp_api,
+            conversation,
+            action,
+            context.execution_grant,
+            {
+                "operation": context.operation,
+                **(
+                    {"target_order_id": context.target_order_id}
+                    if context.target_order_id is not None
+                    else {}
+                ),
+            },
+        )
+        assert response.status_code in {200, 201}
+        if lose_response:
+            raise TimeoutError("synthetic lost MCP response")
+        return response.data
+
+    mcp.call_tool = AsyncMock(side_effect=dispatch)
+    return mcp, mcp_token
+
+
+@pytest.mark.django_db
+def test_confirm_via_mcp_places_only_after_application_confirmation():
+    user = make_user("confirm-via-mcp-place")
+    conversation = Conversation.objects.create(user=user, title="Place")
+    add_cart_item(user)
+    action = create_order_placement_pending_action(user, conversation)
+    client, application_token = authenticated_client(user)
+    mcp, mcp_token = _mcp_application_dispatcher(user, conversation, action)
+
+    with (
+        patch("conversations.views.MCPClient", return_value=mcp) as constructor,
+        patch("conversations.views.run_agent") as agent,
+    ):
+        response = client.post(via_mcp_url(conversation, action), {}, format="json")
+
+    assert response.status_code == 201
+    action.refresh_from_db()
+    assert action.status == PendingAction.Status.COMPLETED
+    assert action.execution_grant_consumed_at is not None
+    assert Order.objects.count() == 1
+    assert OrderConfirmation.objects.get(user=user).consumed_at is not None
+    constructor.assert_called_once_with()
+    agent.assert_not_called()
+    mcp.get_delegated_token.assert_awaited_once_with(application_token=application_token)
+    mcp.call_tool.assert_awaited_once()
+    call = mcp.call_tool.await_args.kwargs
+    assert call["tool_name"] == "place_order"
+    assert call["arguments"] == {
+        "confirmation_id": f"pending-action:{conversation.pk}:{action.pk}"
+    }
+    assert call["user_token"] == mcp_token
+    assert application_token not in str(call["arguments"])
+    assert "execution_grant" not in str(response.data)
+    assert mcp_token not in str(response.data)
+
+
+@pytest.mark.django_db
+@override_settings(ORDER_HIGH_VALUE_THRESHOLD=Decimal("40.00"))
+def test_confirm_via_mcp_requires_separate_high_value_approval():
+    user = make_user("confirm-via-mcp-high")
+    conversation = Conversation.objects.create(user=user, title="High")
+    add_cart_item(user, price=Decimal("50.00"))
+    action = create_order_placement_pending_action(user, conversation)
+    client, _application_token = authenticated_client(user)
+    mcp, _mcp_token = _mcp_application_dispatcher(user, conversation, action)
+
+    with patch("conversations.views.MCPClient", return_value=mcp):
+        rejected = client.post(via_mcp_url(conversation, action), {}, format="json")
+        approved = client.post(
+            f"/api/conversations/{conversation.pk}/pending-actions/{action.pk}/approve-high-value/",
+            {},
+            format="json",
+        )
+        placed = client.post(via_mcp_url(conversation, action), {}, format="json")
+
+    assert rejected.status_code == 409
+    assert approved.status_code == 200
+    assert placed.status_code == 201
+    action.refresh_from_db()
+    assert action.high_value_approved_at is not None
+    assert action.status == PendingAction.Status.COMPLETED
+    assert Order.objects.count() == 1
+    assert mcp.call_tool.await_count == 1
+
+
+@pytest.mark.django_db
+def test_confirm_via_mcp_cancels_only_selected_order_and_recovers_lost_response():
+    user = make_user("confirm-via-mcp-cancel")
+    conversation = Conversation.objects.create(user=user, title="Cancel")
+    order = make_api_order(user, Order.Status.ACCEPTED)
+    action = create_order_cancellation_pending_action(user, conversation, order)
+    client, _application_token = authenticated_client(user)
+    mcp, _mcp_token = _mcp_application_dispatcher(
+        user, conversation, action, lose_response=True
+    )
+
+    with patch("conversations.views.MCPClient", return_value=mcp):
+        response = client.post(via_mcp_url(conversation, action), {}, format="json")
+
+    assert response.status_code == 200
+    action.refresh_from_db()
+    order.refresh_from_db()
+    assert action.status == PendingAction.Status.COMPLETED
+    assert action.result_order_id is None
+    assert order.status == Order.Status.CANCELLED
+    mcp.call_tool.assert_awaited_once()
+
+
+@pytest.mark.django_db
+def test_confirm_via_mcp_revokes_unused_grant_after_dispatch_failure():
+    user = make_user("confirm-via-mcp-failure")
+    conversation = Conversation.objects.create(user=user, title="Failure")
+    add_cart_item(user)
+    action = create_order_placement_pending_action(user, conversation)
+    client, _application_token = authenticated_client(user)
+    mcp, _mcp_token = _mcp_application_dispatcher(user, conversation, action)
+    mcp.call_tool = AsyncMock(side_effect=TimeoutError("synthetic transport failure"))
+
+    with patch("conversations.views.MCPClient", return_value=mcp):
+        response = client.post(via_mcp_url(conversation, action), {}, format="json")
+
+    assert response.status_code == 409
+    action.refresh_from_db()
+    assert action.status == PendingAction.Status.INVALIDATED
+    assert action.execution_grant_hash is not None
+    assert Order.objects.count() == 0
+    assert OrderConfirmation.objects.count() == 0
+
+
+@pytest.mark.django_db
+def test_safe_mcp_preview_returns_no_confirmation_and_legacy_mutations_are_blocked():
+    user = make_user("safe-mcp-preview")
+    add_cart_item(user)
+    client, _token = mcp_authenticated_client(user)
+
+    preview = client.post("/api/mcp/order-preview/", {}, format="json")
+    approval_attempt = client.post(
+        "/api/mcp/order-preview/", {"approve_high_value": True}, format="json"
+    )
+    legacy_preview = client.post("/api/orders/preview/", {}, format="json")
+    legacy_place = client.post(
+        "/api/orders/place/", {"confirmation_id": "x" * 43}, format="json"
+    )
+    legacy_cancel = client.post("/api/orders/1/cancel/", {}, format="json")
+
+    assert preview.status_code == 200
+    assert preview.data["confirmation_id"] is None
+    assert preview.data["expires_at"] is None
+    assert preview.data["high_value_approved"] is False
+    assert approval_attempt.status_code == 400
+    assert legacy_preview.status_code == 403
+    assert legacy_place.status_code == 403
+    assert legacy_cancel.status_code == 403
+    assert Order.objects.count() == 0
+    assert OrderConfirmation.objects.count() == 0
+
+
+@pytest.mark.django_db
+def test_legacy_application_order_mutations_cannot_bypass_pending_actions():
+    user = make_user("legacy-route-disabled")
+    order = make_api_order(user, Order.Status.PLACED)
+    client, _token = authenticated_client(user)
+
+    responses = (
+        client.post("/api/orders/preview/", {}, format="json"),
+        client.post("/api/orders/place/", {"confirmation_id": "x" * 43}, format="json"),
+        client.post(f"/api/orders/{order.pk}/cancel/", {}, format="json"),
+    )
+
+    assert [response.status_code for response in responses] == [409, 409, 409]
+    order.refresh_from_db()
+    assert order.status == Order.Status.PLACED
+    assert Order.objects.count() == 1
+    assert OrderConfirmation.objects.count() == 0
+
+
+@pytest.mark.django_db
+def test_confirm_via_mcp_requires_application_purpose_empty_body_and_owned_action():
+    user = make_user("confirm-via-mcp-scope")
+    other = make_user("confirm-via-mcp-foreign")
+    conversation = Conversation.objects.create(user=user, title="Owned")
+    foreign_conversation = Conversation.objects.create(user=other, title="Foreign")
+    add_cart_item(user)
+    owned_action = create_order_placement_pending_action(user, conversation)
+    add_cart_item(other)
+    foreign_action = create_order_placement_pending_action(other, foreign_conversation)
+    app_client, _app_token = authenticated_client(user)
+    mcp_client, _mcp_token = mcp_authenticated_client(user)
+
+    mcp_response = mcp_client.post(via_mcp_url(conversation, owned_action), {}, format="json")
+    unexpected_field = app_client.post(
+        via_mcp_url(conversation, owned_action),
+        {"authorized_actions": ["place_order"]},
+        format="json",
+    )
+    cross_user = app_client.post(via_mcp_url(foreign_conversation, foreign_action), {}, format="json")
+    cross_conversation = app_client.post(via_mcp_url(conversation, foreign_action), {}, format="json")
+
+    assert mcp_response.status_code == 403
+    assert unexpected_field.status_code == 400
+    assert cross_user.status_code == 404
+    assert cross_conversation.status_code == 404
+    owned_action.refresh_from_db()
+    foreign_action.refresh_from_db()
+    assert owned_action.status == PendingAction.Status.AWAITING_CONFIRMATION
+    assert foreign_action.status == PendingAction.Status.AWAITING_CONFIRMATION
+    assert Order.objects.count() == 0
+    assert OrderConfirmation.objects.count() == 0
+
+
+@pytest.mark.django_db(transaction=True)
+def test_application_confirmation_runs_through_real_mcp_asgi_to_django_execution_api(
+    monkeypatch,
+):
+    import httpx
+    import httpx2
+
+    mcp_root = Path(__file__).resolve().parents[2] / "mcp-server"
+    monkeypatch.syspath_prepend(str(mcp_root))
+    spec = importlib.util.spec_from_file_location(
+        "twiggy_mcp_server_e2e", mcp_root / "server.py"
+    )
+    module = importlib.util.module_from_spec(spec)
+    assert spec.loader is not None
+    spec.loader.exec_module(module)
+
+    from config.asgi import application as django_application
+    from genie.mcp_client import MCPClient
+
+    user = make_user("real-mcp-e2e")
+    conversation = Conversation.objects.create(user=user, title="Real transport")
+    add_cart_item(user, price=Decimal("75.00"))
+    action = create_order_placement_pending_action(user, conversation)
+    application_client, application_token = authenticated_client(user)
+    parent_expiry = AccessToken(application_token)["exp"]
+    delegated = AccessToken.for_user(user)
+    delegated["credential_purpose"] = "mcp"
+    delegated["exp"] = parent_expiry - 30
+    delegated_token = str(delegated)
+
+    mcp_app = module.create_app(
+        django_api_base_url="http://127.0.0.1:8000",
+        verifier_client=httpx.AsyncClient(
+            transport=httpx.ASGITransport(app=django_application),
+            base_url="http://127.0.0.1:8000",
+        ),
+        commerce_client=httpx.AsyncClient(
+            transport=httpx.ASGITransport(app=django_application),
+            base_url="http://127.0.0.1:8000",
+        ),
+    )
+
+    original_async_client = httpx2.AsyncClient
+
+    def mcp_asgi_client(*args, **kwargs):
+        kwargs["transport"] = httpx2.ASGITransport(app=mcp_app)
+        kwargs["base_url"] = "http://127.0.0.1:8001"
+        return original_async_client(*args, **kwargs)
+
+    monkeypatch.setattr(httpx2, "AsyncClient", mcp_asgi_client)
+    monkeypatch.setattr(MCPClient, "get_delegated_token", AsyncMock(return_value=delegated_token))
+    errors = []
+    original_call_tool = MCPClient.call_tool
+
+    async def capture_call_error(self, **kwargs):
+        try:
+            async with mcp_app.router.lifespan_context(mcp_app):
+                return await original_call_tool(self, **kwargs)
+        except Exception as exc:
+            errors.append((type(exc).__name__, str(exc)))
+            raise
+
+    monkeypatch.setattr(MCPClient, "call_tool", capture_call_error)
+
+    response = application_client.post(via_mcp_url(conversation, action), {}, format="json")
+
+    assert response.status_code == 201, (response.data, errors)
+    action.refresh_from_db()
+    assert action.status == PendingAction.Status.COMPLETED
+    assert action.result_order_id == response.data["order"]["id"]
+    assert Order.objects.count() == 1
+    assert OrderConfirmation.objects.get(user=user).consumed_at is not None
+    assert CartItem.objects.filter(cart__user=user).count() == 0
+    assert application_token not in str(response.data)
+    assert delegated_token not in str(response.data)

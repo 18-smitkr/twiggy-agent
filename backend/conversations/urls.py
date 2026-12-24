@@ -8,11 +8,24 @@ from conversations.views import (
     OrderCancellationPreviewView,
     ConversationOrderPreviewView,
     HighValueApprovalView,
+    MCPExecutionGrantView,
+    MCPOrderPreviewView,
+    OrderConfirmationViaMCPView,
     OrderPlacementConfirmationView,
 )
 
 
 urlpatterns = [
+    path(
+        "mcp/order-preview/",
+        MCPOrderPreviewView.as_view(),
+        name="mcp-safe-order-preview",
+    ),
+    path(
+        "mcp/conversations/<int:conversation_id>/pending-actions/<int:action_id>/execute/",
+        MCPExecutionGrantView.as_view(),
+        name="mcp-conversation-pending-action-execute",
+    ),
     path("conversations/", ConversationListCreateView.as_view(), name="conversation-list"),
     path(
         "conversations/<int:conversation_id>/",
@@ -38,6 +51,11 @@ urlpatterns = [
         "conversations/<int:conversation_id>/pending-actions/<int:action_id>/confirm/",
         OrderPlacementConfirmationView.as_view(),
         name="conversation-pending-action-confirm",
+    ),
+    path(
+        "conversations/<int:conversation_id>/pending-actions/<int:action_id>/confirm-via-mcp/",
+        OrderConfirmationViaMCPView.as_view(),
+        name="conversation-pending-action-confirm-via-mcp",
     ),
     path(
         "conversations/<int:conversation_id>/orders/<int:order_id>/cancellation-previews/",

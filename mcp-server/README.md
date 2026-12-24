@@ -40,12 +40,14 @@ For local evaluation and MCP Inspector, use the backend evaluation-token endpoin
 | `get_menu` | `GET /api/restaurants/{restaurant_id}/menu/` with is_veg, is_jain_friendly, cuisine, max_price, spice_level |
 | `add_to_cart` | `POST /api/cart/items/` with dish_id and quantity |
 | `view_cart` | `GET /api/cart/` |
-| `preview_order` | `POST /api/orders/preview/` with approve_high_value and preview_fingerprint (Django currently denies MCP credentials) |
-| `place_order` | `POST /api/orders/place/` with Django-issued confirmation_id (Django currently denies MCP credentials) |
+| `preview_order` | `POST /api/mcp/order-preview/`; tokenless authoritative preview, never approval or placement |
+| `place_order` | Dedicated grant execution API; `confirmation_id` carries a non-secret `pending-action:<conversation_id>:<action_id>` reference only in the trusted call |
 | `track_order` | `GET /api/orders/{order_id}/track/` |
-| `cancel_order` | `POST /api/orders/{order_id}/cancel/` |
+| `cancel_order` | Dedicated grant execution API; `order_id` must match the approved cancellation action |
 
-The eight tool names and argument schemas remain available for compatibility. Restricted MCP credentials can browse restaurants and menus, use authorized cart operations, track owned orders, and validate identity. Django rejects MCP credentials on order preview, placement, cancellation, and conversation approval/confirmation routes until the trusted execution grant phase is implemented. Application order-confirmation workflows continue through the authenticated conversation endpoints.
+The eight tool names and argument names/types remain available. `preview_order` always returns a safe tokenless preview. Passing `approve_high_value=true` returns an application-approval-required result and cannot authorize a charge. Model-originated `place_order` and `cancel_order` calls without the request-scoped grant are rejected. Only the trusted application confirmation endpoint can issue a single-use grant bound to one user, conversation, PendingAction, operation, and cancellation target; Django validates and consumes it. The legacy `/api/orders/preview/`, `/place/`, and `/{order_id}/cancel/` mutation routes return 409 and cannot bypass PendingAction approval. Direct application confirmation endpoints remain available.
+
+For placement, the existing `place_order(confirmation_id)` argument is deliberately interpreted as the non-secret reference `pending-action:<conversation_id>:<action_id>` during a grant-backed call. Raw internal `OrderConfirmation` credentials are never passed through MCP. This semantic change may require evaluator/client updates for callers that previously passed raw confirmation IDs.
 
 ## MCP Inspector
 

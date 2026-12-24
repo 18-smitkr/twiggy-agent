@@ -1,4 +1,8 @@
+import re
+from datetime import datetime, timezone as datetime_timezone
+
 from asgiref.sync import async_to_sync
+from django.conf import settings
 from django.shortcuts import get_object_or_404
 from django.utils import timezone
 from rest_framework import generics, status
@@ -8,30 +12,49 @@ from rest_framework.serializers import ValidationError as SerializerValidationEr
 from rest_framework.request import Request
 from rest_framework.response import Response
 from rest_framework.views import APIView
+from rest_framework_simplejwt.exceptions import TokenError
+from rest_framework_simplejwt.tokens import AccessToken
 
-from accounts.authentication import CredentialPurposePermission
+from accounts.authentication import (
+    APPLICATION_PURPOSE,
+    CREDENTIAL_PURPOSE_CLAIM,
+    MCP_PURPOSE,
+    ApplicationPurposePermission,
+    CredentialPurposePermission,
+    MCPExecutionPermission,
+)
 from genie.agent import MAX_HISTORY_MESSAGES, AgentOutcome, run_agent
+from genie.mcp_client import MCPClient, TrustedExecutionTransportContext
 
 from conversations.models import Conversation, Message, PendingAction
 from conversations.services import (
     PendingActionError,
+    ValidatedExecutionCredentialContext,
     confirm_order_cancellation,
     confirm_order_placement,
+    consume_execution_grant,
     create_order_cancellation_pending_action,
     create_order_placement_pending_action,
+    issue_execution_grant,
     record_high_value_approval,
+    revoke_execution_grant,
 )
 from conversations.serializers import (
     ConversationCreateSerializer,
     ConversationSerializer,
     EmptyRequestSerializer,
+    ExecutionGrantRequestSerializer,
     MessageCreateSerializer,
     MessageSerializer,
+    SafeMCPOrderPreviewRequestSerializer,
     validate_no_sensitive_tokens,
 )
-from orders.services import serialize_order_preview
+from orders.services import OrderRuleViolation, build_order_preview, serialize_order_preview
 from orders.models import Order
 from orders.serializers import OrderSerializer
+
+
+_EXECUTION_GRANT_HEADER_PATTERN = re.compile(r"\A[A-Za-z0-9_-]{43}\Z")
 
 
 def _unsafe_conversation_response() -> Response:
@@ -183,6 +206,35 @@ class OrderPlacementConfirmationView(APIView):
         )
 
 
+class MCPOrderPreviewView(APIView):
+    """Tokenless MCP preview; the model cannot approve or place an order."""
+
+    permission_classes = [IsAuthenticated, MCPExecutionPermission]
+
+    def post(self, request: Request) -> Response:
+        serializer = SafeMCPOrderPreviewRequestSerializer(data=request.data)
+        serializer.is_valid(raise_exception=True)
+        try:
+            snapshot = build_order_preview(request.user)
+        except OrderRuleViolation:
+            return Response(
+                {"detail": "The current cart cannot be previewed."},
+                status=status.HTTP_409_CONFLICT,
+            )
+        approval_required = snapshot.total > settings.ORDER_HIGH_VALUE_THRESHOLD
+        return Response(
+            {
+                "approval_required": approval_required,
+                "high_value_approved": False,
+                "preview_fingerprint": snapshot.fingerprint,
+                "confirmation_id": None,
+                "expires_at": None,
+                "preview": serialize_order_preview(snapshot),
+            },
+            status=status.HTTP_200_OK,
+        )
+
+
 class OrderCancellationPreviewView(APIView):
     permission_classes = [IsAuthenticated, CredentialPurposePermission]
 
@@ -267,6 +319,324 @@ class OrderCancellationConfirmationView(APIView):
                 "order": OrderSerializer(order).data,
             },
             status=status.HTTP_200_OK,
+        )
+
+
+class OrderConfirmationViaMCPView(APIView):
+    """Explicit app confirmation dispatched once through the trusted MCP path."""
+
+    permission_classes = [IsAuthenticated, ApplicationPurposePermission]
+
+    def post(self, request: Request, conversation_id: int, action_id: int) -> Response:
+        serializer = EmptyRequestSerializer(data=request.data)
+        serializer.is_valid(raise_exception=True)
+        conversation = get_object_or_404(
+            Conversation, pk=conversation_id, user=request.user
+        )
+        action = get_object_or_404(
+            PendingAction,
+            pk=action_id,
+            conversation_id=conversation.pk,
+            user=request.user,
+        )
+        if action.action_type == PendingAction.ActionType.ORDER_PLACEMENT:
+            operation = "place_order"
+            arguments = {
+                "confirmation_id": f"pending-action:{conversation.pk}:{action.pk}"
+            }
+            target_order_id = None
+        elif action.action_type == PendingAction.ActionType.ORDER_CANCELLATION:
+            if action.target_order_id is None:
+                return self._not_confirmable()
+            operation = "cancel_order"
+            arguments = {"order_id": action.target_order_id}
+            target_order_id = action.target_order_id
+        else:
+            return self._not_confirmable()
+
+        parent_expiry = _validated_token_expiry(request.auth)
+        if parent_expiry is None:
+            raise AuthenticationFailed("A validated application credential is required.")
+
+        try:
+            mcp = MCPClient()
+            # Exchange before issuing the grant. No outbound request occurs while
+            # PendingAction or commerce locks are held.
+            delegated_token = async_to_sync(mcp.get_delegated_token)(
+                application_token=str(request.auth)
+            )
+            delegated_expiry = _validated_delegated_expiry(
+                delegated_token,
+                user_id=request.user.pk,
+                parent_expiry=parent_expiry,
+            )
+            issued = issue_execution_grant(
+                request.user,
+                conversation,
+                action,
+                credential_context=ValidatedExecutionCredentialContext(
+                    user_id=request.user.pk,
+                    parent_application_expires_at=parent_expiry,
+                    delegated_mcp_expires_at=delegated_expiry,
+                ),
+            )
+        except PendingActionError:
+            return Response(
+                {"detail": "This action is stale, expired, or no longer confirmable."},
+                status=status.HTTP_409_CONFLICT,
+            )
+        except Exception:
+            return Response(
+                {"detail": "The confirmed operation could not be authorized."},
+                status=status.HTTP_503_SERVICE_UNAVAILABLE,
+            )
+
+        try:
+            transport = TrustedExecutionTransportContext(
+                execution_grant=issued.credential,
+                delegated_mcp_credential=delegated_token,
+                conversation_id=conversation.pk,
+                pending_action_id=issued.pending_action.pk,
+                operation=operation,
+                target_order_id=target_order_id,
+            )
+        except Exception:
+            try:
+                revoke_execution_grant(request.user, conversation, issued.pending_action)
+            except Exception:
+                pass
+            return Response(
+                {"detail": "The action could not be safely dispatched."},
+                status=status.HTTP_503_SERVICE_UNAVAILABLE,
+            )
+        try:
+            # Do not retry. A lost response is resolved from Django state below.
+            async_to_sync(mcp.call_tool)(
+                tool_name=operation,
+                arguments=arguments,
+                user_token=delegated_token,
+                execution_context=transport,
+            )
+        except Exception:
+            pass
+
+        try:
+            action = _fresh_action(request.user, conversation, issued.pending_action.pk)
+        except Exception:
+            return Response(
+                {"detail": "The action outcome could not be safely resolved."},
+                status=status.HTTP_503_SERVICE_UNAVAILABLE,
+            )
+        if action.status != PendingAction.Status.COMPLETED:
+            if action.status == PendingAction.Status.EXECUTION_AUTHORIZED:
+                try:
+                    revoke_execution_grant(request.user, conversation, action)
+                except PendingActionError:
+                    # Execution may have committed while revocation waited.
+                    pass
+                except Exception:
+                    return Response(
+                        {"detail": "The action outcome could not be safely resolved."},
+                        status=status.HTTP_503_SERVICE_UNAVAILABLE,
+                    )
+                try:
+                    action = _fresh_action(request.user, conversation, action.pk)
+                except Exception:
+                    return Response(
+                        {"detail": "The action outcome could not be safely resolved."},
+                        status=status.HTTP_503_SERVICE_UNAVAILABLE,
+                    )
+            if action.status != PendingAction.Status.COMPLETED:
+                return Response(
+                    {"detail": "The action did not complete. Review it and confirm again."},
+                    status=(
+                        status.HTTP_503_SERVICE_UNAVAILABLE
+                        if action.status == PendingAction.Status.EXECUTION_AUTHORIZED
+                        else status.HTTP_409_CONFLICT
+                    ),
+                )
+
+        order = action.result_order if operation == "place_order" else action.target_order
+        if order is None:
+            return Response(
+                {"detail": "The completed action could not be safely retrieved."},
+                status=status.HTTP_503_SERVICE_UNAVAILABLE,
+            )
+        try:
+            order = Order.objects.select_related("restaurant").prefetch_related("items").get(pk=order.pk)
+        except Exception:
+            return Response(
+                {"detail": "The completed order could not be safely retrieved."},
+                status=status.HTTP_503_SERVICE_UNAVAILABLE,
+            )
+        return Response(
+            {
+                "pending_action_id": action.pk,
+                "status": action.status,
+                "completed_at": action.completed_at,
+                "order": OrderSerializer(order).data,
+            },
+            status=(
+                status.HTTP_201_CREATED
+                if operation == "place_order"
+                else status.HTTP_200_OK
+            ),
+        )
+
+    @staticmethod
+    def _not_confirmable() -> Response:
+        return Response(
+            {"detail": "This action is not available for confirmation."},
+            status=status.HTTP_409_CONFLICT,
+        )
+
+
+def _validated_token_expiry(token) -> datetime | None:
+    if token is None or token.get(CREDENTIAL_PURPOSE_CLAIM) != APPLICATION_PURPOSE:
+        return None
+    raw_expiry = token.get("exp")
+    if isinstance(raw_expiry, bool) or not isinstance(raw_expiry, int):
+        return None
+    try:
+        expiry = datetime.fromtimestamp(raw_expiry, tz=datetime_timezone.utc)
+    except (OverflowError, OSError, ValueError):
+        return None
+    return expiry if expiry > timezone.now() else None
+
+
+def _validated_delegated_expiry(raw_token: str, *, user_id: int, parent_expiry):
+    try:
+        token = AccessToken(raw_token)
+        raw_user_id = token.get("user_id")
+        raw_expiry = token.get("exp")
+        delegated_user_id = int(raw_user_id)
+        delegated_expiry = datetime.fromtimestamp(
+            raw_expiry,
+            tz=datetime_timezone.utc,
+        )
+    except (TokenError, TypeError, ValueError, OverflowError, OSError):
+        raise AuthenticationFailed("The delegated credential is invalid.") from None
+    if (
+        token.get(CREDENTIAL_PURPOSE_CLAIM) != MCP_PURPOSE
+        or delegated_user_id != user_id
+        or isinstance(raw_expiry, bool)
+        or not isinstance(raw_expiry, int)
+        or delegated_expiry <= timezone.now()
+        or delegated_expiry > parent_expiry
+    ):
+        raise AuthenticationFailed("The delegated credential is invalid.")
+    return delegated_expiry
+
+
+def _fresh_action(user, conversation, action_id):
+    return PendingAction.objects.select_related("result_order", "target_order").get(
+        pk=action_id,
+        conversation=conversation,
+        user=user,
+    )
+
+
+class MCPExecutionGrantView(APIView):
+    """Execute one action using a validated MCP JWT and single-use grant."""
+
+    permission_classes = [IsAuthenticated, MCPExecutionPermission]
+
+    def post(
+        self,
+        request: Request,
+        conversation_id: int,
+        action_id: int,
+    ) -> Response:
+        serializer = ExecutionGrantRequestSerializer(data=request.data)
+        serializer.is_valid(raise_exception=True)
+
+        raw_credential = request.headers.get("X-Twiggy-Execution-Grant")
+        if (
+            not isinstance(raw_credential, str)
+            or _EXECUTION_GRANT_HEADER_PATTERN.fullmatch(raw_credential) is None
+        ):
+            return Response(
+                {"detail": "A valid execution credential header is required."},
+                status=status.HTTP_400_BAD_REQUEST,
+            )
+
+        conversation = get_object_or_404(
+            Conversation,
+            pk=conversation_id,
+            user=request.user,
+        )
+        pending_action = get_object_or_404(
+            PendingAction,
+            pk=action_id,
+            conversation_id=conversation.pk,
+            user=request.user,
+        )
+        credential_context = self._credential_context(request)
+
+        try:
+            order, completed_action = consume_execution_grant(
+                request.user,
+                conversation,
+                pending_action,
+                raw_credential,
+                serializer.validated_data["operation"],
+                credential_context=credential_context,
+                target_order_id=serializer.validated_data.get("target_order_id"),
+            )
+        except PendingActionError:
+            return Response(
+                {
+                    "detail": (
+                        "The execution authorization is invalid, expired, or no longer usable."
+                    )
+                },
+                status=status.HTTP_409_CONFLICT,
+            )
+        except Exception:
+            return Response(
+                {"detail": "The authorized operation could not be completed."},
+                status=status.HTTP_503_SERVICE_UNAVAILABLE,
+            )
+
+        return Response(
+            {
+                "pending_action": {
+                    "id": completed_action.pk,
+                    "action_type": completed_action.action_type,
+                    "status": completed_action.status,
+                    "completed_at": completed_action.completed_at,
+                },
+                "order": OrderSerializer(order).data,
+            },
+            status=(
+                status.HTTP_201_CREATED
+                if completed_action.action_type == PendingAction.ActionType.ORDER_PLACEMENT
+                else status.HTTP_200_OK
+            ),
+        )
+
+    @staticmethod
+    def _credential_context(request: Request) -> ValidatedExecutionCredentialContext:
+        token = request.auth
+        if token is None or token.get(CREDENTIAL_PURPOSE_CLAIM) != MCP_PURPOSE:
+            raise AuthenticationFailed("A validated MCP credential is required.")
+        expires_at_epoch = token.get("exp")
+        if isinstance(expires_at_epoch, bool) or not isinstance(expires_at_epoch, int):
+            raise AuthenticationFailed("The MCP credential context is invalid.")
+        try:
+            delegated_expiry = datetime.fromtimestamp(
+                expires_at_epoch,
+                tz=datetime_timezone.utc,
+            )
+        except (OverflowError, OSError, ValueError) as exc:
+            raise AuthenticationFailed("The MCP credential context is invalid.") from exc
+
+        # MCP credentials are issued with an expiry no later than their
+        # validated application parent, so this shared bound is conservative.
+        return ValidatedExecutionCredentialContext(
+            user_id=request.user.pk,
+            parent_application_expires_at=delegated_expiry,
+            delegated_mcp_expires_at=delegated_expiry,
         )
 
 

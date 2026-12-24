@@ -24,6 +24,13 @@ _MCP_ALLOWED_EXACT = frozenset(
 _MCP_ALLOWED_PATTERNS = (
     ("GET", re.compile(r"\A/api/restaurants/[^/]+/menu/\Z")),
     ("GET", re.compile(r"\A/api/orders/[0-9]+/track/\Z")),
+    (
+        "POST",
+        re.compile(
+            r"\A/api/mcp/conversations/[0-9]+/pending-actions/[0-9]+/execute/\Z"
+        ),
+    ),
+    ("POST", re.compile(r"\A/api/mcp/order-preview/\Z")),
 )
 
 
@@ -80,6 +87,20 @@ class ApplicationPurposePermission(BasePermission):
     def has_permission(self, request, view) -> bool:
         token = request.auth
         return token is not None and token.get(CREDENTIAL_PURPOSE_CLAIM) == APPLICATION_PURPOSE
+
+
+class MCPExecutionPermission(BasePermission):
+    """Allow only validated MCP credentials on the exact execution route."""
+
+    message = "A restricted MCP credential is required for this operation."
+
+    def has_permission(self, request, view) -> bool:
+        token = request.auth
+        return (
+            token is not None
+            and token.get(CREDENTIAL_PURPOSE_CLAIM) == MCP_PURPOSE
+            and _mcp_request_allowed(request)
+        )
 
 
 class RejectMCPCredentialPermission(BasePermission):

@@ -44,6 +44,40 @@ class EmptyRequestSerializer(StrictInputSerializer):
     pass
 
 
+class ExecutionGrantRequestSerializer(StrictInputSerializer):
+    """Untrusted operation reference supplied to the restricted MCP route."""
+
+    operation = serializers.ChoiceField(choices=("place_order", "cancel_order"))
+    target_order_id = serializers.IntegerField(min_value=1, required=False)
+
+    def validate(self, attrs: dict[str, Any]) -> dict[str, Any]:
+        operation = attrs["operation"]
+        has_target = "target_order_id" in attrs
+        if operation == "cancel_order" and not has_target:
+            raise serializers.ValidationError(
+                {"target_order_id": "This field is required for cancellation."}
+            )
+        if operation == "place_order" and has_target:
+            raise serializers.ValidationError(
+                {"target_order_id": "This field is not accepted for placement."}
+            )
+        return attrs
+
+
+class SafeMCPOrderPreviewRequestSerializer(StrictInputSerializer):
+    """Legacy MCP preview arguments accepted without granting approval."""
+
+    approve_high_value = serializers.BooleanField(required=False, default=False)
+    preview_fingerprint = serializers.CharField(required=False, allow_blank=False)
+
+    def validate_approve_high_value(self, value: bool) -> bool:
+        if value:
+            raise serializers.ValidationError(
+                "High-value approval requires the trusted application workflow."
+            )
+        return value
+
+
 class ConversationCreateSerializer(StrictInputSerializer):
     title = serializers.CharField(
         max_length=120,

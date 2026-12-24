@@ -1,42 +1,16 @@
 # Order confirmation and status simulator
 
-## Preview and high-value approval contract
+## Preview and confirmation contract
 
-Genie must show the full response from `POST /api/orders/preview/` and ask the user to confirm the displayed order.
+Order preview and consequential confirmation now run through the conversation PendingAction workflow. `POST /api/conversations/<conversation_id>/order-previews/` creates the authoritative preview. For a total above `ORDER_HIGH_VALUE_THRESHOLD` (default `2000.00`), the user must first approve the unchanged preview through `approve-high-value/`, then explicitly confirm placement through `confirm/` or `confirm-via-mcp/`. The confirmation endpoint revalidates cart fingerprint and price snapshots. High-value approval never places an order.
 
-For a total at or below `ORDER_HIGH_VALUE_THRESHOLD` (default `2000.00`), the preview response contains a one-use `confirmation_id`. Submit it to `POST /api/orders/place/` only after the user confirms the preview.
+MCP `preview_order` calls `POST /api/mcp/order-preview/`, which returns a tokenless preview and never creates `OrderConfirmation`. `approve_high_value=true` cannot authorize an order. During a grant-backed placement, the existing MCP `place_order(confirmation_id)` argument carries a non-secret `pending-action:<conversation_id>:<action_id>` reference, never a raw confirmation credential.
 
-For an order above the threshold, the first preview returns `approval_required: true`, `high_value_approved: false`, `confirmation_id: null`, and a `preview_fingerprint`. Genie must explicitly ask the user to approve the displayed high-value order. If the user says yes, Genie calls preview again with `{"approve_high_value": true, "preview_fingerprint": "<fingerprint from first preview>"}`. The server issues a usable confirmation ID only if that fingerprint still matches the current cart, prices, restrictions, restaurant availability, and delivery address. If anything changed, Genie must show a fresh preview and ask again. If the user declines, do not place the order. This is the required "Ask User: YES?" gate; placement itself never bypasses it.
+Legacy `POST /api/orders/preview/`, `/api/orders/place/`, and `/api/orders/<order_id>/cancel/` mutation requests return 409 and cannot bypass the conversation confirmation workflow. Use the conversation placement or cancellation preview and confirmation endpoints instead. The application-purpose `/confirm/` and `/confirm-cancellation/` endpoints still perform their existing direct Django service flow. The optional `/confirm-via-mcp/` endpoint dispatches one single-use grant-backed MCP operation and then returns state read from Django.
 
-```http
-POST /api/orders/preview/
-Authorization: Bearer <access token>
-Content-Type: application/json
+The safe preview includes the stored profile delivery address, nullable delivery coordinates, `estimated_delivery_minutes`, restaurant external ID, and dish external IDs. ETA is calculated by Django only when the necessary coordinates exist. For a multi-dish cart, this implementation uses the longest dish preparation time plus the travel estimate; missing coordinates yield a null ETA.
 
-{}
-```
-
-```http
-POST /api/orders/preview/
-Authorization: Bearer <access token>
-Content-Type: application/json
-
-{"approve_high_value": true, "preview_fingerprint": "<fingerprint from first preview>"}
-```
-
-The preview also returns the stored profile delivery address, nullable delivery coordinates, `estimated_delivery_minutes`, the restaurant `external_id`, and each item's dish `external_id`. ETA is calculated by Django only when both user coordinates and restaurant coordinates exist. For a multi-dish cart, this implementation uses the longest dish preparation time plus the existing travel estimate; the competition dataset documentation does not specify aggregation semantics. Missing coordinates yield a null ETA.
-
-After the final confirmation ID is issued:
-
-```http
-POST /api/orders/place/
-Authorization: Bearer <access token>
-Content-Type: application/json
-
-{"confirmation_id": "<confirmation ID from preview>"}
-```
-
-The server stores only a SHA-256 hash of the random confirmation ID. It expires after `ORDER_CONFIRMATION_TTL_SECONDS` (default 600), can be consumed once, and is rejected if the cart fingerprint, user restrictions, delivery address or coordinates, ETA inputs, availability, restaurant status, dish identity, or current prices changed. Placement uses the confirmation's address, coordinate, and ETA snapshots.
+For MCP-backed execution, the raw grant travels only in `X-Twiggy-Execution-Grant` on the one matching MCP tool-call request and then to the exact Django execution API. The MCP server does not authorize from model arguments; Django binds the credential to the authenticated user, PendingAction, operation, expiry, and target order and consumes it atomically.
 
 ## Order status simulator
 
