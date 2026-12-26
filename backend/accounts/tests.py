@@ -13,6 +13,13 @@ from rest_framework.test import APIClient
 from rest_framework.exceptions import AuthenticationFailed, ValidationError
 from rest_framework_simplejwt.tokens import AccessToken, RefreshToken
 
+from accounts.authentication import (
+    MCP_DELEGATED_SCOPES,
+    MCP_EXTERNAL_SCOPES,
+    MCP_SCOPE_ORDER_PLACE,
+    MCP_SCOPES_CLAIM,
+)
+
 from accounts.evaluation_provisioning import provision_local_application_evaluation
 from accounts.views import _issue_mcp_access_token
 
@@ -182,7 +189,7 @@ def test_expired_mcp_and_non_access_jwt_credentials_fail_authentication() -> Non
 
 
 @pytest.mark.django_db
-def test_evaluation_token_is_mcp_scoped_and_cannot_access_consequential_routes() -> None:
+def test_evaluation_token_supports_owned_external_order_workflow() -> None:
     from cart.models import CartItem
     from menu.models import Dish
     from orders.models import Order
@@ -192,6 +199,7 @@ def test_evaluation_token_is_mcp_scoped_and_cannot_access_consequential_routes()
     assert response.status_code == 200
     token = AccessToken(response.data["token"])
     assert token["credential_purpose"] == "mcp"
+    assert set(token[MCP_SCOPES_CLAIM]) == set(MCP_EXTERNAL_SCOPES)
     purpose_override = APIClient().post(
         "/api/eval/token/",
         evaluation_data(credential_purpose="application"),
@@ -245,6 +253,14 @@ def test_evaluation_token_is_mcp_scoped_and_cannot_access_consequential_routes()
         "/api/cart/items/", {"dish_id": dish.pk, "quantity": 2}, format="json"
     )
     cart = client.get("/api/cart/")
+    assert CartItem.objects.filter(cart__user=user, dish=dish, quantity=2).exists()
+    preview = client.post("/api/mcp/order-preview/", {}, format="json")
+    confirmation_id = preview.data["confirmation_id"]
+    placed = client.post(
+        "/api/mcp/orders/place/",
+        {"confirmation_id": confirmation_id},
+        format="json",
+    )
     tracked = client.get(f"/api/orders/{owned_order.pk}/track/")
     foreign_track = client.get(f"/api/orders/{foreign_order.pk}/track/")
 
@@ -254,13 +270,77 @@ def test_evaluation_token_is_mcp_scoped_and_cannot_access_consequential_routes()
     assert menu.status_code == 200 and menu.data[0]["id"] == dish.pk
     assert empty_cart.status_code == 200 and empty_cart.data["items"] == []
     assert added.status_code == 201 and added.data["quantity"] == 2
-    assert CartItem.objects.filter(cart__user=user, dish=dish, quantity=2).exists()
     assert cart.status_code == 200
     assert cart.data["items"][0]["dish"]["id"] == dish.pk
+    assert preview.status_code == 200
+    assert preview.data["confirmation_id"]
+    assert preview.data["expires_at"]
+    assert preview.data["user_confirmation_required"] is True
+    assert placed.status_code == 201
+    assert placed.data["status"] == Order.Status.PLACED
+    replay = client.post(
+        "/api/mcp/orders/place/",
+        {"confirmation_id": confirmation_id},
+        format="json",
+    )
+    assert replay.status_code == 409
     assert tracked.status_code == 200
     assert tracked.data["id"] == owned_order.pk
     assert tracked.data["status"] == Order.Status.PLACED
     assert foreign_track.status_code == 404
+    cancelled = client.post(
+        f"/api/mcp/orders/{placed.data['id']}/cancel/", {}, format="json"
+    )
+    foreign_cancel = client.post(
+        f"/api/mcp/orders/{foreign_order.pk}/cancel/", {}, format="json"
+    )
+    assert cancelled.status_code == 200
+    assert cancelled.data["status"] == Order.Status.CANCELLED
+    assert foreign_cancel.status_code == 409
+
+
+@pytest.mark.django_db
+@override_settings(ORDER_HIGH_VALUE_THRESHOLD=Decimal("20.00"))
+def test_external_mcp_high_value_preview_fails_closed_without_confirmation() -> None:
+    from menu.models import Dish
+    from orders.models import OrderConfirmation
+    from restaurants.models import Restaurant
+
+    response = APIClient().post("/api/eval/token/", evaluation_data(), format="json")
+    client = APIClient()
+    client.credentials(HTTP_AUTHORIZATION=f"Bearer {response.data['token']}")
+    user = User.objects.get(pk=AccessToken(response.data["token"])["user_id"])
+    restaurant = Restaurant.objects.create(
+        name="High Value Scope Kitchen", city="Bengaluru", is_open=True
+    )
+    dish = Dish.objects.create(
+        restaurant=restaurant,
+        name="Synthetic High Value Dish",
+        is_veg=True,
+        is_jain_friendly=True,
+        allergens=[],
+        allergens_known=True,
+        price=Decimal("35.00"),
+        prep_time_minutes=10,
+        is_available=True,
+    )
+    client.post("/api/cart/items/", {"dish_id": dish.pk, "quantity": 1}, format="json")
+
+    preview = client.post("/api/mcp/order-preview/", {}, format="json")
+    attempted_place = client.post(
+        "/api/mcp/orders/place/",
+        {"confirmation_id": "synthetic-unapproved-confirmation"},
+        format="json",
+    )
+
+    assert preview.status_code == 200
+    assert preview.data["approval_required"] is True
+    assert preview.data["external_confirmation_unavailable"] is True
+    assert "trusted application" in preview.data["limitation"]
+    assert preview.data["confirmation_id"] is None
+    assert preview.data["expires_at"] is None
+    assert attempted_place.status_code == 409
+    assert OrderConfirmation.objects.filter(user=user).count() == 0
 
 
 @pytest.mark.django_db
@@ -320,6 +400,7 @@ def test_mcp_permission_matrix_denies_unallowlisted_routes_and_methods_without_w
     client = APIClient()
     token = AccessToken.for_user(user)
     token["credential_purpose"] = "mcp"
+    token[MCP_SCOPES_CLAIM] = sorted(MCP_DELEGATED_SCOPES)
     client.credentials(HTTP_AUTHORIZATION=f"Bearer {token}")
     application_refresh = RefreshToken.for_user(user)
     application_refresh["credential_purpose"] = "application"
@@ -349,6 +430,8 @@ def test_mcp_permission_matrix_denies_unallowlisted_routes_and_methods_without_w
         ("post", "/api/orders/preview/", {}),
         ("post", "/api/orders/place/", {"confirmation_id": confirmation_id}),
         ("post", f"/api/orders/{owned_order.pk}/cancel/", {}),
+        ("post", "/api/mcp/orders/place/", {"confirmation_id": confirmation_id}),
+        ("post", f"/api/mcp/orders/{owned_order.pk}/cancel/", {}),
         ("post", "/api/conversations/", {"title": "MCP must not create"}),
         ("get", "/api/conversations/", None),
         ("get", f"/api/conversations/{conversation.pk}/", None),
@@ -453,6 +536,8 @@ def test_application_can_delegate_short_lived_user_bound_mcp_access() -> None:
     assert set(response.data) == {"access"}
     delegated = AccessToken(response.data["access"])
     assert delegated["credential_purpose"] == "mcp"
+    assert set(delegated[MCP_SCOPES_CLAIM]) == set(MCP_DELEGATED_SCOPES)
+    assert MCP_SCOPE_ORDER_PLACE not in delegated[MCP_SCOPES_CLAIM]
     assert int(delegated["user_id"]) == first.pk
     assert delegated["user_id"] != second.pk
     assert delegated["exp"] - delegated["iat"] <= 180
@@ -462,6 +547,10 @@ def test_application_can_delegate_short_lived_user_bound_mcp_access() -> None:
     mcp_client.credentials(HTTP_AUTHORIZATION=f"Bearer {response.data['access']}")
     assert mcp_client.post("/api/auth/mcp-token/", {}, format="json").status_code == 403
     assert mcp_client.patch("/api/profile/", {"city": "Escalated"}, format="json").status_code == 403
+    assert mcp_client.post(
+        "/api/mcp/orders/place/", {"confirmation_id": "synthetic-token"}, format="json"
+    ).status_code == 403
+    assert mcp_client.post("/api/mcp/orders/1/cancel/", {}, format="json").status_code == 403
 
 
 @pytest.mark.django_db

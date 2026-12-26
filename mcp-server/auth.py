@@ -6,6 +6,16 @@ import httpx
 from mcp.server.auth.provider import AccessToken, TokenVerifier
 
 MCP_CREDENTIAL_PURPOSE = "mcp"
+MCP_KNOWN_SCOPES = frozenset({
+    "mcp:profile:read",
+    "mcp:catalog:read",
+    "mcp:cart:write",
+    "mcp:orders:read",
+    "mcp:orders:preview",
+    "mcp:orders:place",
+    "mcp:orders:cancel",
+    "mcp:grant:execute",
+})
 
 
 def _decode_validated_claims(token: str) -> dict[str, Any] | None:
@@ -56,6 +66,14 @@ class DjangoTokenVerifier(TokenVerifier):
         claims = _decode_validated_claims(token)
         if claims is None or claims.get("credential_purpose") != MCP_CREDENTIAL_PURPOSE:
             return None
+        credential_scopes = claims.get("credential_scopes")
+        if (
+            not isinstance(credential_scopes, list)
+            or any(not isinstance(scope, str) for scope in credential_scopes)
+            or len(credential_scopes) != len(set(credential_scopes))
+            or not set(credential_scopes).issubset(MCP_KNOWN_SCOPES)
+        ):
+            return None
         raw_user_id = claims.get("user_id")
         try:
             user_id = int(raw_user_id)
@@ -69,7 +87,7 @@ class DjangoTokenVerifier(TokenVerifier):
         return AccessToken(
             token=token,
             client_id=f"django-user-{user_id}",
-            scopes=[],
+            scopes=sorted(credential_scopes),
             subject=str(user_id),
             expires_at=expires_at,
             claims={"user_id": user_id},

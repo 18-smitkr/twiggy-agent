@@ -14,18 +14,46 @@ For MCP-backed execution, the raw grant travels only in `X-Twiggy-Execution-Gran
 
 ## Order status simulator
 
-Run one due-transition pass:
+`python manage.py runserver` and the MCP server do not start this simulator.
+For automatic progression, keep it running as a separate backend process. The
+simulator checks every 30 seconds by default and advances each due order by at
+most one state per pass. With the default age thresholds, an order takes about
+31 minutes to progress from `PLACED` to `DELIVERED` (1 + 5 + 10 + 15 minutes).
+
+For local development, start Django in one PowerShell terminal:
+
+```powershell
+cd backend
+.\.venv\Scripts\Activate.ps1
+python manage.py runserver 127.0.0.1:8000
+```
+
+Start the simulator in a second terminal from the repository root:
+
+```powershell
+cd backend
+.\.venv\Scripts\Activate.ps1
+python manage.py simulate_order_status --interval 15
+```
+
+To verify or manually process currently due orders once, run this from `backend`:
 
 ```powershell
 python manage.py simulate_order_status --once
 ```
 
-Run continuously with a 15-second pass interval:
+The default interval is `ORDER_SIMULATOR_INTERVAL_SECONDS` (30 seconds). Durations before each transition are configured independently with `ORDER_PLACED_AFTER_SECONDS`, `ORDER_ACCEPTED_AFTER_SECONDS`, `ORDER_PREPARING_AFTER_SECONDS`, and `ORDER_OUT_FOR_DELIVERY_AFTER_SECONDS`. Defaults are 60, 300, 600, and 900 seconds. Each pass advances an order by at most one state. Database row locks with `skip_locked` prevent two simulator workers from advancing the same order.
 
-```powershell
-python manage.py simulate_order_status --interval 15
+In production, configure the process supervisor to run the same long-lived worker
+from the backend application directory, using the deployed virtual environment:
+
+```text
+<backend-venv-python> manage.py simulate_order_status --interval 30
 ```
 
-The default interval is `ORDER_SIMULATOR_INTERVAL_SECONDS` (30). Durations before each transition are configured independently with `ORDER_PLACED_AFTER_SECONDS`, `ORDER_ACCEPTED_AFTER_SECONDS`, `ORDER_PREPARING_AFTER_SECONDS`, and `ORDER_OUT_FOR_DELIVERY_AFTER_SECONDS`. Defaults are 60, 300, 600, and 900 seconds. Each pass advances an order by at most one state. Database row locks with `skip_locked` prevent two simulator workers from advancing the same order.
-
-In deployment, run the continuous command as a managed background worker (for example, a dedicated process under the deployment process supervisor), not inside web workers. The one-pass mode can also be invoked periodically by a scheduler.
+Keep it as a separately supervised worker alongside the Django web service, with
+automatic restart on process failure. Alternatively, schedule
+`<backend-venv-python> manage.py simulate_order_status --once` at an interval
+appropriate for the configured durations. Do not run the continuous command
+inside each web worker; database locks protect concurrent processes, but a
+single dedicated worker avoids unnecessary contention.

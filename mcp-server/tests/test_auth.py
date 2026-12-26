@@ -7,8 +7,19 @@ import pytest
 from auth import DjangoTokenVerifier
 
 
-def token(user_id: int, purpose: str = "mcp") -> str:
-    payload = base64.urlsafe_b64encode(json.dumps({"user_id": user_id, "exp": 4_000_000_000, "credential_purpose": purpose}).encode()).decode().rstrip("=")
+EXTERNAL_SCOPES = [
+    "mcp:profile:read", "mcp:catalog:read", "mcp:cart:write", "mcp:orders:read",
+    "mcp:orders:preview", "mcp:orders:place", "mcp:orders:cancel",
+]
+
+
+def token(user_id: int, purpose: str = "mcp", scopes=None) -> str:
+    payload = base64.urlsafe_b64encode(json.dumps({
+        "user_id": user_id,
+        "exp": 4_000_000_000,
+        "credential_purpose": purpose,
+        "credential_scopes": EXTERNAL_SCOPES if scopes is None else scopes,
+    }).encode()).decode().rstrip("=")
     return f"header.{payload}.signature"
 
 
@@ -26,6 +37,7 @@ async def test_verifier_delegates_validation_to_django_and_sets_subject():
     assert verified is not None
     assert verified.subject == "41"
     assert verified.token == token(41)
+    assert verified.scopes == sorted(EXTERNAL_SCOPES)
     assert seen == [f"Bearer {token(41)}"]
     await client.aclose()
 
@@ -48,4 +60,6 @@ async def test_verifier_rejects_application_purpose_even_after_django_validation
     verifier = DjangoTokenVerifier("http://django", client=client)
     assert await verifier.verify_token(token(41, purpose="application")) is None
     assert await verifier.verify_token(token(41, purpose="unknown")) is None
+    assert await verifier.verify_token(token(41, scopes=["mcp:admin"])) is None
+    assert await verifier.verify_token(token(41, scopes=["mcp:orders:place", "mcp:orders:place"])) is None
     await client.aclose()

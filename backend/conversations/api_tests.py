@@ -14,6 +14,8 @@ from django.utils import timezone
 from rest_framework.test import APIClient
 from rest_framework_simplejwt.tokens import AccessToken
 
+from accounts.authentication import MCP_DELEGATED_SCOPES, MCP_SCOPES_CLAIM
+
 from cart.models import Cart, CartItem
 from conversations.models import Conversation, Message, PendingAction
 from conversations.services import (
@@ -24,7 +26,7 @@ from conversations.services import (
     record_high_value_approval,
     revoke_execution_grant,
 )
-from genie.agent import AgentOutcome
+from genie.agent import AgentOutcome, GenieAgentError
 from menu.models import Dish
 from orders.models import Order, OrderConfirmation
 from restaurants.models import Restaurant
@@ -54,6 +56,7 @@ def mcp_authenticated_client(user, *, expired=False):
     client = APIClient()
     access = AccessToken.for_user(user)
     access["credential_purpose"] = "mcp"
+    access[MCP_SCOPES_CLAIM] = sorted(MCP_DELEGATED_SCOPES)
     if expired:
         access["exp"] = int(timezone.now().timestamp()) - 10
     client.credentials(HTTP_AUTHORIZATION=f"Bearer {access}")
@@ -238,7 +241,13 @@ def test_message_creation_saves_user_and_assistant_and_forwards_validated_jwt():
         Message.Role.ASSISTANT,
     ]
     agent.assert_awaited_once_with(
-        "Hello", user_token=token, history=[], return_outcome=True
+        "Hello",
+        user_token=token,
+        history=[],
+        return_outcome=True,
+        profile_city=None,
+        delivery_coordinates_available=False,
+        active_orders=[],
     )
     assert token not in repr(response.data)
 
@@ -392,29 +401,42 @@ def test_conversation_title_rejects_standalone_and_embedded_tokens(title):
 
 
 @pytest.mark.django_db
-def test_agent_failure_is_safe_and_keeps_user_message():
+def test_agent_failure_is_safe_and_keeps_user_message(caplog):
     user = make_user("failing-agent")
     conversation = Conversation.objects.create(user=user, title="Chat")
     client, token = authenticated_client(user)
     with patch(
         "conversations.views.run_agent",
-        new=AsyncMock(side_effect=RuntimeError(f"internal failure {token}")),
+        new=AsyncMock(side_effect=GenieAgentError(
+            f"internal failure {token}",
+            stage="provider_request",
+            category="provider_request_failed",
+            http_status=503,
+            error_type="APIConnectionError",
+            provider_code="UNAVAILABLE",
+        )),
     ):
         response = client.post(
             f"/api/conversations/{conversation.pk}/messages/",
             {"content": "Please help"},
             format="json",
+            HTTP_X_REQUEST_ID="trace-synthetic-01",
         )
 
     assert response.status_code == 503
     assert token not in response.content.decode()
+    assert "check your conversation and cart before retrying" in response.data["detail"]
+    assert response.data["request_id"] == "trace-synthetic-01"
+    assert response["X-Request-ID"] == "trace-synthetic-01"
+    assert "genie_failure stage=provider_request category=provider_request_failed http_status=503 error_type=APIConnectionError provider_code=UNAVAILABLE request_id=trace-synthetic-01" in caplog.text
+    assert token not in caplog.text
     assert list(conversation.messages.values_list("role", "content")) == [
         (Message.Role.USER, "Please help")
     ]
 
 
 @pytest.mark.django_db
-def test_sensitive_token_in_agent_response_is_not_persisted():
+def test_sensitive_token_in_agent_response_is_not_persisted(caplog):
     user = make_user("token-response")
     conversation = Conversation.objects.create(user=user, title="Chat")
     client, _token = authenticated_client(user)
@@ -429,6 +451,9 @@ def test_sensitive_token_in_agent_response_is_not_persisted():
 
     assert response.status_code == 503
     assert "A" * 43 not in response.content.decode()
+    assert response.data["request_id"]
+    assert "stage=response_validation category=sensitive_provider_response" in caplog.text
+    assert "A" * 43 not in caplog.text
     assert list(conversation.messages.values_list("role", "content")) == [
         (Message.Role.USER, "Please help")
     ]
@@ -462,6 +487,70 @@ def test_recent_history_is_bounded_and_keeps_roles_in_order():
         Message.Role.ASSISTANT if i % 2 else Message.Role.USER for i in range(3, 15)
     ]
     assert "authorized_actions" not in agent.await_args.kwargs
+
+
+@pytest.mark.django_db
+@pytest.mark.parametrize("coordinates_available", [False, True])
+def test_message_passes_saved_city_and_coordinate_availability_to_agent(coordinates_available):
+    user = make_user(f"profile-context-{coordinates_available}")
+    user.city = "Bengaluru"
+    if coordinates_available:
+        user.delivery_latitude = Decimal("12.971600")
+        user.delivery_longitude = Decimal("77.594600")
+    user.save()
+    conversation = Conversation.objects.create(user=user, title="Chat")
+    client, _token = authenticated_client(user)
+
+    with patch(
+        "conversations.views.run_agent",
+        new=AsyncMock(
+            return_value=AgentOutcome(response="I found options.", blocked_action=None)
+        ),
+    ) as agent:
+        response = client.post(
+            f"/api/conversations/{conversation.pk}/messages/",
+            {"content": "Find me a quick lunch"},
+            format="json",
+        )
+
+    assert response.status_code == 201
+    assert agent.await_args.kwargs["profile_city"] == "Bengaluru"
+    assert agent.await_args.kwargs["delivery_coordinates_available"] is coordinates_available
+    assert agent.await_args.kwargs["active_orders"] == []
+    assert "delivery_latitude" not in agent.await_args.kwargs
+    assert "delivery_longitude" not in agent.await_args.kwargs
+
+
+@pytest.mark.django_db
+def test_message_includes_only_owned_active_orders_across_conversations():
+    user = make_user("order-context-owner")
+    current_conversation = Conversation.objects.create(user=user, title="Current chat")
+    Conversation.objects.create(user=user, title="Earlier chat")
+    other_user = make_user("order-context-other-owner")
+    Conversation.objects.create(user=other_user, title="Other user's chat")
+    owned_placed = make_api_order(user, Order.Status.PLACED)
+    owned_delivery = make_api_order(user, Order.Status.OUT_FOR_DELIVERY)
+    make_api_order(user, Order.Status.CANCELLED)
+    make_api_order(other_user, Order.Status.ACCEPTED)
+    client, _token = authenticated_client(user)
+
+    with patch(
+        "conversations.views.run_agent",
+        new=AsyncMock(
+            return_value=AgentOutcome(response="I found your active orders.", blocked_action=None)
+        ),
+    ) as agent:
+        response = client.post(
+            f"/api/conversations/{current_conversation.pk}/messages/",
+            {"content": "What is the status of my order?"},
+            format="json",
+        )
+
+    assert response.status_code == 201
+    assert agent.await_args.kwargs["active_orders"] == [
+        {"id": owned_placed.pk, "status": Order.Status.PLACED},
+        {"id": owned_delivery.pk, "status": Order.Status.OUT_FOR_DELIVERY},
+    ]
 
 
 @pytest.mark.django_db
@@ -1778,6 +1867,7 @@ def via_mcp_url(conversation, action):
 def _mcp_application_dispatcher(user, conversation, action, *, lose_response=False):
     mcp_access = AccessToken.for_user(user)
     mcp_access["credential_purpose"] = "mcp"
+    mcp_access[MCP_SCOPES_CLAIM] = sorted(MCP_DELEGATED_SCOPES)
     mcp_token = str(mcp_access)
     mcp_api, _token = mcp_authenticated_client(user)
     mcp = AsyncMock()
@@ -1815,20 +1905,48 @@ def test_confirm_via_mcp_places_only_after_application_confirmation():
     add_cart_item(user)
     action = create_order_placement_pending_action(user, conversation)
     client, application_token = authenticated_client(user)
-    mcp, mcp_token = _mcp_application_dispatcher(user, conversation, action)
+    mcp, mcp_token = _mcp_application_dispatcher(
+        user,
+        conversation,
+        action,
+        lose_response=True,
+    )
 
     with (
         patch("conversations.views.MCPClient", return_value=mcp) as constructor,
         patch("conversations.views.run_agent") as agent,
     ):
         response = client.post(via_mcp_url(conversation, action), {}, format="json")
+        replay = client.post(via_mcp_url(conversation, action), {}, format="json")
 
     assert response.status_code == 201
+    assert replay.status_code == 200
     action.refresh_from_db()
     assert action.status == PendingAction.Status.COMPLETED
     assert action.execution_grant_consumed_at is not None
     assert Order.objects.count() == 1
     assert OrderConfirmation.objects.get(user=user).consumed_at is not None
+    order = Order.objects.get(pk=response.data["order"]["id"])
+    assistant_message = Message.objects.get(
+        conversation=conversation,
+        role=Message.Role.ASSISTANT,
+        metadata__order_confirmation_action_id=action.pk,
+    )
+    assert response.data["assistant_message"]["id"] == assistant_message.pk
+    assert replay.data["assistant_message"]["id"] == assistant_message.pk
+    assert assistant_message.content == (
+        f"Order #{order.pk} was placed at {order.restaurant.name}. "
+        f"Total: INR {order.total}. Status: {order.get_status_display()}."
+    )
+    assert Message.objects.filter(
+        conversation=conversation,
+        role=Message.Role.ASSISTANT,
+        metadata__order_confirmation_action_id=action.pk,
+    ).count() == 1
+    history = client.get(f"/api/conversations/{conversation.pk}/messages/")
+    assert history.status_code == 200
+    assert history.data[-1]["id"] == assistant_message.pk
+    assert history.data[-1]["content"] == assistant_message.content
     constructor.assert_called_once_with()
     agent.assert_not_called()
     mcp.get_delegated_token.assert_awaited_once_with(application_token=application_token)
@@ -1845,6 +1963,53 @@ def test_confirm_via_mcp_places_only_after_application_confirmation():
 
 
 @pytest.mark.django_db
+def test_completed_order_retry_recovers_confirmation_message_without_replacing_order():
+    user = make_user("confirm-via-mcp-message-recovery")
+    conversation = Conversation.objects.create(user=user, title="Message recovery")
+    add_cart_item(user)
+    action = create_order_placement_pending_action(user, conversation)
+    client, _application_token = authenticated_client(user)
+    mcp, _mcp_token = _mcp_application_dispatcher(user, conversation, action)
+
+    with (
+        patch("conversations.views.MCPClient", return_value=mcp),
+        patch(
+            "conversations.views._persist_order_confirmation_message",
+            side_effect=RuntimeError("synthetic message persistence failure"),
+        ),
+    ):
+        failed_response = client.post(
+            via_mcp_url(conversation, action), {}, format="json"
+        )
+
+    assert failed_response.status_code == 503
+    action.refresh_from_db()
+    assert action.status == PendingAction.Status.COMPLETED
+    assert Order.objects.count() == 1
+    assert not Message.objects.filter(
+        conversation=conversation,
+        role=Message.Role.ASSISTANT,
+        metadata__order_confirmation_action_id=action.pk,
+    ).exists()
+
+    with patch("conversations.views.MCPClient", return_value=mcp):
+        recovered_response = client.post(
+            via_mcp_url(conversation, action), {}, format="json"
+        )
+
+    assert recovered_response.status_code == 200
+    assert recovered_response.data["order"]["id"] == action.result_order_id
+    assert recovered_response.data["assistant_message"]["content"]
+    assert Order.objects.count() == 1
+    assert Message.objects.filter(
+        conversation=conversation,
+        role=Message.Role.ASSISTANT,
+        metadata__order_confirmation_action_id=action.pk,
+    ).count() == 1
+    mcp.call_tool.assert_awaited_once()
+
+
+@pytest.mark.django_db
 @override_settings(ORDER_HIGH_VALUE_THRESHOLD=Decimal("40.00"))
 def test_confirm_via_mcp_requires_separate_high_value_approval():
     user = make_user("confirm-via-mcp-high")
@@ -1856,6 +2021,11 @@ def test_confirm_via_mcp_requires_separate_high_value_approval():
 
     with patch("conversations.views.MCPClient", return_value=mcp):
         rejected = client.post(via_mcp_url(conversation, action), {}, format="json")
+        assert not Message.objects.filter(
+            conversation=conversation,
+            role=Message.Role.ASSISTANT,
+            metadata__order_confirmation_action_id=action.pk,
+        ).exists()
         approved = client.post(
             f"/api/conversations/{conversation.pk}/pending-actions/{action.pk}/approve-high-value/",
             {},
@@ -1870,6 +2040,12 @@ def test_confirm_via_mcp_requires_separate_high_value_approval():
     assert action.high_value_approved_at is not None
     assert action.status == PendingAction.Status.COMPLETED
     assert Order.objects.count() == 1
+    confirmation_message = Message.objects.get(
+        conversation=conversation,
+        role=Message.Role.ASSISTANT,
+        metadata__order_confirmation_action_id=action.pk,
+    )
+    assert f"Order #{action.result_order_id}" in confirmation_message.content
     assert mcp.call_tool.await_count == 1
 
 
@@ -1915,6 +2091,11 @@ def test_confirm_via_mcp_revokes_unused_grant_after_dispatch_failure():
     assert action.execution_grant_hash is not None
     assert Order.objects.count() == 0
     assert OrderConfirmation.objects.count() == 0
+    assert not Message.objects.filter(
+        conversation=conversation,
+        role=Message.Role.ASSISTANT,
+        metadata__order_confirmation_action_id=action.pk,
+    ).exists()
 
 
 @pytest.mark.django_db
@@ -2025,6 +2206,7 @@ def test_application_confirmation_runs_through_real_mcp_asgi_to_django_execution
     parent_expiry = AccessToken(application_token)["exp"]
     delegated = AccessToken.for_user(user)
     delegated["credential_purpose"] = "mcp"
+    delegated[MCP_SCOPES_CLAIM] = sorted(MCP_DELEGATED_SCOPES)
     delegated["exp"] = parent_expiry - 30
     delegated_token = str(delegated)
 
@@ -2073,3 +2255,177 @@ def test_application_confirmation_runs_through_real_mcp_asgi_to_django_execution
     assert CartItem.objects.filter(cart__user=user).count() == 0
     assert application_token not in str(response.data)
     assert delegated_token not in str(response.data)
+
+
+@pytest.mark.django_db(transaction=True)
+def test_external_evaluation_token_completes_contract_through_real_mcp_client(monkeypatch):
+    import asyncio
+    import json
+    import httpx
+    import httpx2
+    from mcp import ClientSession
+    from mcp.client.streamable_http import streamable_http_client
+
+    mcp_root = Path(__file__).resolve().parents[2] / "mcp-server"
+    monkeypatch.syspath_prepend(str(mcp_root))
+    spec = importlib.util.spec_from_file_location(
+        "twiggy_external_mcp_e2e", mcp_root / "server.py"
+    )
+    module = importlib.util.module_from_spec(spec)
+    assert spec.loader is not None
+    spec.loader.exec_module(module)
+
+    from config.asgi import application as django_application
+
+    token_response = APIClient().post(
+        "/api/eval/token/",
+        {
+            "diet": "jain",
+            "allergens": ["peanuts"],
+            "city": "Bengaluru",
+            "budget": "500.00",
+        },
+        format="json",
+    )
+    assert token_response.status_code == 200
+    token = token_response.data["token"]
+    token_claims = AccessToken(token)
+    user = User.objects.get(pk=token_claims["user_id"])
+
+    restaurant = Restaurant.objects.create(
+        name="Synthetic MCP Contract Kitchen",
+        city="Bengaluru",
+        is_open=True,
+    )
+    dish = Dish.objects.create(
+        restaurant=restaurant,
+        name="Synthetic Jain Bowl",
+        is_veg=True,
+        contains_egg=False,
+        is_jain_friendly=True,
+        allergens=[],
+        allergens_known=True,
+        price=Decimal("35.00"),
+        prep_time_minutes=12,
+        is_available=True,
+    )
+
+    mcp_app = module.create_app(
+        django_api_base_url="http://127.0.0.1:8000",
+        verifier_client=httpx.AsyncClient(
+            transport=httpx.ASGITransport(app=django_application),
+            base_url="http://127.0.0.1:8000",
+        ),
+        commerce_client=httpx.AsyncClient(
+            transport=httpx.ASGITransport(app=django_application),
+            base_url="http://127.0.0.1:8000",
+        ),
+    )
+    original_async_client = httpx2.AsyncClient
+
+    def mcp_asgi_client(*args, **kwargs):
+        kwargs["transport"] = httpx2.ASGITransport(app=mcp_app)
+        kwargs["base_url"] = "http://127.0.0.1:8001"
+        return original_async_client(*args, **kwargs)
+
+    monkeypatch.setattr(httpx2, "AsyncClient", mcp_asgi_client)
+
+    def decoded(result):
+        values = []
+        for block in result.content:
+            if getattr(block, "text", None):
+                try:
+                    parsed = json.loads(block.text)
+                    if isinstance(parsed, str):
+                        try:
+                            parsed = json.loads(parsed)
+                        except ValueError:
+                            pass
+                    values.append(parsed)
+                except ValueError:
+                    values.append(block.text)
+        if len(values) == 1:
+            return values[0]
+        return values
+
+    async def workflow():
+        async with mcp_app.router.lifespan_context(mcp_app):
+            async with original_async_client(
+                transport=httpx2.ASGITransport(app=mcp_app),
+                base_url="http://127.0.0.1:8001",
+                headers={
+                    "Authorization": f"Bearer {token}",
+                    "Accept": "application/json, text/event-stream",
+                },
+            ) as transport_client:
+                async with streamable_http_client(
+                    "http://127.0.0.1:8001/mcp",
+                    http_client=transport_client,
+                ) as (read_stream, write_stream):
+                    async with ClientSession(read_stream, write_stream) as session:
+                        await session.initialize()
+                        tools = await session.list_tools()
+                        schemas = {tool.name: tool.input_schema for tool in tools.tools}
+                        expected = {
+                            "search_restaurants", "get_menu", "add_to_cart", "view_cart",
+                            "preview_order", "place_order", "track_order", "cancel_order",
+                        }
+                        assert set(schemas) == expected
+                        assert schemas["place_order"]["properties"]["confirmation_id"]["type"] == "string"
+                        assert schemas["cancel_order"]["properties"]["order_id"]["type"] == "integer"
+                        assert schemas["preview_order"]["properties"]["approve_high_value"]["type"] == "boolean"
+
+                        searched = decoded(await session.call_tool(
+                            "search_restaurants", {"city": "Bengaluru", "is_veg": True}
+                        ))
+                        searched_rows = searched if isinstance(searched, list) else [searched]
+                        assert any(row["id"] == restaurant.pk for row in searched_rows)
+                        menu = decoded(await session.call_tool(
+                            "get_menu",
+                            {
+                                "restaurant_id": restaurant.pk,
+                                "is_veg": True,
+                                "is_jain_friendly": True,
+                                "max_price": "500",
+                            },
+                        ))
+                        menu_rows = menu if isinstance(menu, list) else [menu]
+                        assert any(row["id"] == dish.pk for row in menu_rows)
+                        added = decoded(await session.call_tool(
+                            "add_to_cart", {"dish_id": dish.pk, "quantity": 1}
+                        ))
+                        assert added["quantity"] == 1
+                        cart = decoded(await session.call_tool("view_cart", {}))
+                        assert cart["items"][0]["dish"]["id"] == dish.pk
+                        preview = decoded(await session.call_tool("preview_order", {}))
+                        confirmation_id = preview["confirmation_id"]
+                        assert isinstance(confirmation_id, str) and len(confirmation_id) >= 40
+                        assert preview["expires_at"]
+                        assert preview["user_confirmation_required"] is True
+
+                        # The synthetic evaluator is acting as the external client
+                        # after obtaining user confirmation outside the MCP protocol.
+                        placed = decoded(await session.call_tool(
+                            "place_order", {"confirmation_id": confirmation_id}
+                        ))
+                        assert placed["status"] == Order.Status.PLACED
+                        order_id = placed["id"]
+                        replay = decoded(await session.call_tool(
+                            "place_order", {"confirmation_id": confirmation_id}
+                        ))
+                        assert replay["error"]["status_code"] == 409
+                        tracked = decoded(await session.call_tool(
+                            "track_order", {"order_id": order_id}
+                        ))
+                        assert tracked["id"] == order_id
+                        cancelled = decoded(await session.call_tool(
+                            "cancel_order", {"order_id": order_id}
+                        ))
+                        assert cancelled["status"] == Order.Status.CANCELLED
+                        cancel_replay = decoded(await session.call_tool(
+                            "cancel_order", {"order_id": order_id}
+                        ))
+                        assert cancel_replay["error"]["status_code"] == 409
+
+    asyncio.run(workflow())
+    assert not Order.objects.filter(user=user, status=Order.Status.PLACED).exists()

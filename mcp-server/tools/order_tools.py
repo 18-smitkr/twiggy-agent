@@ -16,7 +16,7 @@ def register_order_tools(
         preview_fingerprint: str | None = None,
         ctx: Context | None = None,
     ) -> Any:
-        """Return a safe tokenless preview; approval remains in the application."""
+        """Preview with expiry; the client must obtain explicit user confirmation."""
         if ctx is not None:
             extract_execution_request_context(ctx, expected_operation="preview_order")
         if approve_high_value:
@@ -33,13 +33,19 @@ def register_order_tools(
 
     @server.tool()
     async def place_order(confirmation_id: str, ctx: Context | None = None) -> Any:
-        """Execute only an application-authorized PendingAction reference."""
+        """Place a confirmed external order or an application-granted Genie action."""
         transport = (
             extract_execution_request_context(ctx, expected_operation="place_order")
             if ctx is not None
             else None
         )
-        if transport is None or execute is None:
+        if transport is None:
+            return await request(
+                "POST",
+                "/api/mcp/orders/place/",
+                body={"confirmation_id": confirmation_id},
+            )
+        if execute is None:
             return _application_confirmation_required()
         expected_reference = f"pending-action:{transport.conversation_id}:{transport.pending_action_id}"
         if confirmation_id != expected_reference:
@@ -63,7 +69,9 @@ def register_order_tools(
             if ctx is not None
             else None
         )
-        if transport is None or execute is None:
+        if transport is None:
+            return await request("POST", f"/api/mcp/orders/{order_id}/cancel/", body={})
+        if execute is None:
             return _application_confirmation_required()
         return await execute(transport)
 

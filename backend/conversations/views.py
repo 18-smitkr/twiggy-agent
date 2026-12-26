@@ -3,6 +3,7 @@ from datetime import datetime, timezone as datetime_timezone
 
 from asgiref.sync import async_to_sync
 from django.conf import settings
+from django.db import transaction
 from django.shortcuts import get_object_or_404
 from django.utils import timezone
 from rest_framework import generics, status
@@ -19,11 +20,13 @@ from accounts.authentication import (
     APPLICATION_PURPOSE,
     CREDENTIAL_PURPOSE_CLAIM,
     MCP_PURPOSE,
+    MCP_SCOPE_ORDER_PLACE,
     ApplicationPurposePermission,
     CredentialPurposePermission,
     MCPExecutionPermission,
 )
 from genie.agent import MAX_HISTORY_MESSAGES, AgentOutcome, run_agent
+from genie.diagnostics import log_failure, request_correlation_id, safe_http_status
 from genie.mcp_client import MCPClient, TrustedExecutionTransportContext
 
 from conversations.models import Conversation, Message, PendingAction
@@ -49,12 +52,25 @@ from conversations.serializers import (
     SafeMCPOrderPreviewRequestSerializer,
     validate_no_sensitive_tokens,
 )
-from orders.services import OrderRuleViolation, build_order_preview, serialize_order_preview
+from orders.services import (
+    OrderRuleViolation,
+    build_order_preview,
+    cancel_order,
+    create_order_confirmation,
+    place_confirmed_order,
+    serialize_order_preview,
+)
 from orders.models import Order
-from orders.serializers import OrderSerializer
+from orders.serializers import OrderSerializer, PlaceOrderRequestSerializer
 
 
 _EXECUTION_GRANT_HEADER_PATTERN = re.compile(r"\A[A-Za-z0-9_-]{43}\Z")
+_ACTIVE_ORDER_STATUSES = (
+    Order.Status.PLACED,
+    Order.Status.ACCEPTED,
+    Order.Status.PREPARING,
+    Order.Status.OUT_FOR_DELIVERY,
+)
 
 
 def _unsafe_conversation_response() -> Response:
@@ -62,6 +78,37 @@ def _unsafe_conversation_response() -> Response:
         {"detail": "Conversation messages could not be safely processed."},
         status=status.HTTP_503_SERVICE_UNAVAILABLE,
     )
+
+
+def _genie_failure_response(
+    request_id: str,
+    *,
+    stage: str,
+    category: str,
+    http_status: int | None = None,
+    error_type: str | None = None,
+    provider_code: str | None = None,
+) -> Response:
+    log_failure(
+        request_id=request_id,
+        stage=stage,
+        category=category,
+        http_status=http_status,
+        error_type=error_type,
+        provider_code=provider_code,
+    )
+    response = Response(
+        {
+            "detail": (
+                "The assistant could not complete your request. "
+                "Your message was saved; check your conversation and cart before retrying."
+            ),
+            "request_id": request_id,
+        },
+        status=status.HTTP_503_SERVICE_UNAVAILABLE,
+    )
+    response["X-Request-ID"] = request_id
+    return response
 
 
 def _create_preview(user, conversation):
@@ -207,7 +254,7 @@ class OrderPlacementConfirmationView(APIView):
 
 
 class MCPOrderPreviewView(APIView):
-    """Tokenless MCP preview; the model cannot approve or place an order."""
+    """Issue external confirmations only to the separately scoped evaluation client."""
 
     permission_classes = [IsAuthenticated, MCPExecutionPermission]
 
@@ -222,6 +269,32 @@ class MCPOrderPreviewView(APIView):
                 status=status.HTTP_409_CONFLICT,
             )
         approval_required = snapshot.total > settings.ORDER_HIGH_VALUE_THRESHOLD
+        scopes = request.auth.get("credential_scopes", [])
+        external_order_scope = MCP_SCOPE_ORDER_PLACE in scopes
+        if external_order_scope and not approval_required:
+            try:
+                confirmation_id, confirmation = create_order_confirmation(
+                    request.user,
+                    snapshot,
+                    high_value_approved=False,
+                )
+            except OrderRuleViolation:
+                return Response(
+                    {"detail": "The cart changed during preview. Preview again."},
+                    status=status.HTTP_409_CONFLICT,
+                )
+            return Response(
+                {
+                    "approval_required": False,
+                    "high_value_approved": False,
+                    "preview_fingerprint": snapshot.fingerprint,
+                    "confirmation_id": confirmation_id,
+                    "expires_at": confirmation.expires_at,
+                    "preview": serialize_order_preview(snapshot),
+                    "user_confirmation_required": True,
+                },
+                status=status.HTTP_200_OK,
+            )
         return Response(
             {
                 "approval_required": approval_required,
@@ -230,9 +303,60 @@ class MCPOrderPreviewView(APIView):
                 "confirmation_id": None,
                 "expires_at": None,
                 "preview": serialize_order_preview(snapshot),
+                "external_confirmation_unavailable": bool(
+                    external_order_scope and approval_required
+                ),
+                "limitation": (
+                    "High-value orders require separate approval through the trusted application."
+                    if external_order_scope and approval_required
+                    else None
+                ),
             },
             status=status.HTTP_200_OK,
         )
+
+
+class MCPExternalPlaceOrderView(APIView):
+    """Place a user-confirmed external order through the existing atomic service."""
+
+    permission_classes = [IsAuthenticated, CredentialPurposePermission]
+
+    def post(self, request: Request) -> Response:
+        serializer = PlaceOrderRequestSerializer(data=request.data)
+        serializer.is_valid(raise_exception=True)
+        try:
+            order = place_confirmed_order(
+                request.user,
+                serializer.validated_data["confirmation_id"],
+            )
+        except OrderRuleViolation as exc:
+            return Response({"detail": str(exc)}, status=status.HTTP_409_CONFLICT)
+        except Exception:
+            return Response(
+                {"detail": "Order placement could not be completed."},
+                status=status.HTTP_503_SERVICE_UNAVAILABLE,
+            )
+        return Response(OrderSerializer(order).data, status=status.HTTP_201_CREATED)
+
+
+class MCPExternalCancelOrderView(APIView):
+    """Cancel an owned eligible order through the row-locked order service."""
+
+    permission_classes = [IsAuthenticated, CredentialPurposePermission]
+
+    def post(self, request: Request, order_id: int) -> Response:
+        serializer = EmptyRequestSerializer(data=request.data)
+        serializer.is_valid(raise_exception=True)
+        try:
+            order = cancel_order(request.user, order_id)
+        except OrderRuleViolation as exc:
+            return Response({"detail": str(exc)}, status=status.HTTP_409_CONFLICT)
+        except Exception:
+            return Response(
+                {"detail": "Order cancellation could not be completed."},
+                status=status.HTTP_503_SERVICE_UNAVAILABLE,
+            )
+        return Response(OrderSerializer(order).data, status=status.HTTP_200_OK)
 
 
 class OrderCancellationPreviewView(APIView):
@@ -339,6 +463,35 @@ class OrderConfirmationViaMCPView(APIView):
             conversation_id=conversation.pk,
             user=request.user,
         )
+        if (
+            action.action_type == PendingAction.ActionType.ORDER_PLACEMENT
+            and action.status == PendingAction.Status.COMPLETED
+        ):
+            try:
+                order = Order.objects.select_related("restaurant").prefetch_related("items").get(
+                    pk=action.result_order_id,
+                    user=request.user,
+                )
+                assistant_message = _persist_order_confirmation_message(
+                    conversation,
+                    action,
+                    order,
+                )
+            except Exception:
+                return Response(
+                    {"detail": "The completed order confirmation could not be safely retrieved."},
+                    status=status.HTTP_503_SERVICE_UNAVAILABLE,
+                )
+            return Response(
+                {
+                    "pending_action_id": action.pk,
+                    "status": action.status,
+                    "completed_at": action.completed_at,
+                    "order": OrderSerializer(order).data,
+                    "assistant_message": MessageSerializer(assistant_message).data,
+                },
+                status=status.HTTP_200_OK,
+            )
         if action.action_type == PendingAction.ActionType.ORDER_PLACEMENT:
             operation = "place_order"
             arguments = {
@@ -463,19 +616,38 @@ class OrderConfirmationViaMCPView(APIView):
                 status=status.HTTP_503_SERVICE_UNAVAILABLE,
             )
         try:
-            order = Order.objects.select_related("restaurant").prefetch_related("items").get(pk=order.pk)
+            order = Order.objects.select_related("restaurant").prefetch_related("items").get(
+                pk=order.pk,
+                user=request.user,
+            )
         except Exception:
             return Response(
                 {"detail": "The completed order could not be safely retrieved."},
                 status=status.HTTP_503_SERVICE_UNAVAILABLE,
             )
+        assistant_message = None
+        if operation == "place_order":
+            try:
+                assistant_message = _persist_order_confirmation_message(
+                    conversation,
+                    action,
+                    order,
+                )
+            except Exception:
+                return Response(
+                    {"detail": "The order was placed, but its conversation confirmation could not be saved."},
+                    status=status.HTTP_503_SERVICE_UNAVAILABLE,
+                )
+        response_data = {
+            "pending_action_id": action.pk,
+            "status": action.status,
+            "completed_at": action.completed_at,
+            "order": OrderSerializer(order).data,
+        }
+        if assistant_message is not None:
+            response_data["assistant_message"] = MessageSerializer(assistant_message).data
         return Response(
-            {
-                "pending_action_id": action.pk,
-                "status": action.status,
-                "completed_at": action.completed_at,
-                "order": OrderSerializer(order).data,
-            },
+            response_data,
             status=(
                 status.HTTP_201_CREATED
                 if operation == "place_order"
@@ -490,6 +662,38 @@ class OrderConfirmationViaMCPView(APIView):
             status=status.HTTP_409_CONFLICT,
         )
 
+
+def _persist_order_confirmation_message(
+    conversation: Conversation,
+    action: PendingAction,
+    order: Order,
+) -> Message:
+    """Persist one model-free confirmation for a verified completed placement."""
+    with transaction.atomic():
+        locked_conversation = Conversation.objects.select_for_update().get(
+            pk=conversation.pk,
+            user_id=conversation.user_id,
+        )
+        existing = Message.objects.filter(
+            conversation=locked_conversation,
+            role=Message.Role.ASSISTANT,
+            metadata__order_confirmation_action_id=action.pk,
+        ).first()
+        if existing is not None:
+            return existing
+        content = (
+            f"Order #{order.pk} was placed at {order.restaurant.name}. "
+            f"Total: INR {order.total}. Status: {order.get_status_display()}."
+        )
+        return Message.objects.create(
+            conversation=locked_conversation,
+            role=Message.Role.ASSISTANT,
+            content=content,
+            metadata={
+                "order_confirmation_action_id": action.pk,
+                "order_id": order.pk,
+            },
+        )
 
 def _validated_token_expiry(token) -> datetime | None:
     if token is None or token.get(CREDENTIAL_PURPOSE_CLAIM) != APPLICATION_PURPOSE:
@@ -691,6 +895,7 @@ class ConversationMessagesView(APIView):
         return Response(MessageSerializer(messages, many=True).data)
 
     def post(self, request: Request, conversation_id: int) -> Response:
+        request_id = request_correlation_id(request)
         conversation = self.get_conversation(request, conversation_id)
         serializer = MessageCreateSerializer(data=request.data)
         serializer.is_valid(raise_exception=True)
@@ -719,7 +924,11 @@ class ConversationMessagesView(APIView):
             for message in previous_messages:
                 validate_no_sensitive_tokens(message.content)
         except SerializerValidationError:
-            return _unsafe_conversation_response()
+            return _genie_failure_response(
+                request_id,
+                stage="history_validation",
+                category="unsafe_history",
+            )
 
         history = [
             {"role": message.role, "content": message.content}
@@ -727,21 +936,38 @@ class ConversationMessagesView(APIView):
         ]
 
         try:
+            active_orders = list(
+                Order.objects.filter(
+                    user=request.user,
+                    status__in=_ACTIVE_ORDER_STATUSES,
+                )
+                .order_by("id")
+                .values("id", "status")
+            )
             agent_result = async_to_sync(run_agent)(
                 content,
                 user_token=user_token,
                 history=history,
                 return_outcome=True,
+                profile_city=request.user.city or None,
+                delivery_coordinates_available=(
+                    request.user.delivery_latitude is not None
+                    and request.user.delivery_longitude is not None
+                ),
+                active_orders=active_orders,
             )
-        except Exception:
-            return Response(
-                {
-                    "detail": (
-                        "The assistant could not complete your request. "
-                        "Your message was saved; please try again."
-                    )
-                },
-                status=status.HTTP_503_SERVICE_UNAVAILABLE,
+        except Exception as exc:
+            return _genie_failure_response(
+                request_id,
+                stage=getattr(exc, "stage", "agent_orchestration"),
+                category=getattr(exc, "category", "agent_failure"),
+                http_status=(
+                    getattr(exc, "http_status", None)
+                    if getattr(exc, "http_status", None) is not None
+                    else safe_http_status(exc)
+                ),
+                error_type=getattr(exc, "error_type", None),
+                provider_code=getattr(exc, "provider_code", None),
             )
 
         preview_data = None
@@ -776,9 +1002,10 @@ class ConversationMessagesView(APIView):
             elif agent_result.blocked_action is None:
                 assistant_content = agent_result.response
             else:
-                return Response(
-                    {"detail": "The assistant could not safely complete your request."},
-                    status=status.HTTP_503_SERVICE_UNAVAILABLE,
+                return _genie_failure_response(
+                    request_id,
+                    stage="response_validation",
+                    category="assistant_output_invalid",
                 )
         elif isinstance(agent_result, str):
             # Preserve compatibility with existing integrations and test doubles
@@ -789,17 +1016,17 @@ class ConversationMessagesView(APIView):
 
         try:
             if not isinstance(assistant_content, str) or not assistant_content.strip():
-                raise SerializerValidationError("Assistant response is empty or invalid.")
+                return _genie_failure_response(
+                    request_id,
+                    stage="response_validation",
+                    category="assistant_output_invalid",
+                )
             validate_no_sensitive_tokens(assistant_content)
         except SerializerValidationError:
-            return Response(
-                {
-                    "detail": (
-                        "The assistant could not complete your request. "
-                        "Your message was saved; please try again."
-                    )
-                },
-                status=status.HTTP_503_SERVICE_UNAVAILABLE,
+            return _genie_failure_response(
+                request_id,
+                stage="response_validation",
+                category="sensitive_provider_response",
             )
 
         assistant_message = Message.objects.create(

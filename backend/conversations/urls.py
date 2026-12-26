@@ -9,6 +9,8 @@ from conversations.views import (
     ConversationOrderPreviewView,
     HighValueApprovalView,
     MCPExecutionGrantView,
+    MCPExternalCancelOrderView,
+    MCPExternalPlaceOrderView,
     MCPOrderPreviewView,
     OrderConfirmationViaMCPView,
     OrderPlacementConfirmationView,
@@ -20,6 +22,16 @@ urlpatterns = [
         "mcp/order-preview/",
         MCPOrderPreviewView.as_view(),
         name="mcp-safe-order-preview",
+    ),
+    path(
+        "mcp/orders/place/",
+        MCPExternalPlaceOrderView.as_view(),
+        name="mcp-external-order-place",
+    ),
+    path(
+        "mcp/orders/<int:order_id>/cancel/",
+        MCPExternalCancelOrderView.as_view(),
+        name="mcp-external-order-cancel",
     ),
     path(
         "mcp/conversations/<int:conversation_id>/pending-actions/<int:action_id>/execute/",

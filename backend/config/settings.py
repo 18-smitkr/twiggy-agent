@@ -9,6 +9,29 @@ from dotenv import load_dotenv
 BASE_DIR = Path(__file__).resolve().parent.parent
 load_dotenv(BASE_DIR / ".env")
 
+LOGGING = {
+    "version": 1,
+    "disable_existing_loggers": False,
+    "handlers": {
+        "genie_console": {
+            "class": "logging.StreamHandler",
+            "formatter": "genie_safe",
+        },
+    },
+    "formatters": {
+        "genie_safe": {
+            "format": "%(levelname)s %(message)s",
+        },
+    },
+    "loggers": {
+        "twiggy.genie": {
+            "handlers": ["genie_console"],
+            "level": "WARNING",
+            "propagate": False,
+        },
+    },
+}
+
 SECRET_KEY = os.environ.get("DJANGO_SECRET_KEY") or secrets.token_urlsafe(50)
 DEBUG = os.environ.get("DJANGO_DEBUG", "").lower() in {"1", "true", "yes"}
 ALLOWED_HOSTS = ["localhost", "127.0.0.1", "[::1]"]
@@ -61,7 +84,16 @@ TEMPLATES = [
 WSGI_APPLICATION = "config.wsgi.application"
 ASGI_APPLICATION = "config.asgi.application"
 
-if os.environ.get("DB_NAME"):
+LOCAL_EVALUATION_SQLITE_PATH = os.environ.get("LOCAL_EVALUATION_SQLITE_PATH", "").strip()
+
+if LOCAL_EVALUATION_SQLITE_PATH:
+    DATABASES = {
+        "default": {
+            "ENGINE": "django.db.backends.sqlite3",
+            "NAME": LOCAL_EVALUATION_SQLITE_PATH,
+        }
+    }
+elif os.environ.get("DB_NAME"):
     DATABASES = {
         "default": {
             "ENGINE": "django.db.backends.postgresql",
@@ -157,6 +189,12 @@ DJANGO_API_BASE_URL = os.environ.get(
 ).strip().rstrip("/")
 
 GEMINI_API_KEY = os.environ.get('GEMINI_API_KEY', '').strip()
-GEMINI_MODEL = os.environ.get("GEMINI_MODEL", "gemini-helium").strip() or "gemini-helium"
-GEMINI_TIMEOUT_SECONDS = float(os.environ.get('GEMINI_TIMEOUT_SECONDS', '30'))
+GEMINI_MODEL = os.environ.get("GEMINI_MODEL", "gemini-3.5-flash-lite").strip() or "gemini-3.5-flash-lite"
+GEMINI_TIMEOUT_SECONDS = float(os.environ.get('GEMINI_TIMEOUT_SECONDS', '90'))
+MODEL_PROVIDER = os.environ.get("MODEL_PROVIDER", "gemini").strip().lower()
+OPENAI_API_KEY = os.environ.get("OPENAI_API_KEY", "").strip()
+OPENAI_MODEL = os.environ.get("OPENAI_MODEL", "").strip()
+OPENAI_TIMEOUT_SECONDS = float(
+    os.environ.get("OPENAI_TIMEOUT_SECONDS", os.environ.get("GEMINI_TIMEOUT_SECONDS", "30"))
+)
 MCP_SERVER_URL = os.environ.get("MCP_SERVER_URL", "http://127.0.0.1:8001/mcp").strip()

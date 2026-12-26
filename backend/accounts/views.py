@@ -16,6 +16,9 @@ from rest_framework_simplejwt.views import TokenObtainPairView, TokenRefreshView
 
 from accounts.authentication import (
     CREDENTIAL_PURPOSE_CLAIM,
+    MCP_DELEGATED_SCOPES,
+    MCP_EXTERNAL_SCOPES,
+    MCP_SCOPES_CLAIM,
     MCP_PURPOSE,
     ApplicationPurposePermission,
     PurposeJWTAuthentication,
@@ -78,7 +81,7 @@ class EvaluationTokenView(APIView):
             user = create_evaluation_user(serializer.validated_data)
             # Evaluation credentials have no parent application token. Their
             # independently short lifetime is preserved here.
-            token = _issue_mcp_access_token(user)
+            token = _issue_mcp_access_token(user, scopes=MCP_EXTERNAL_SCOPES)
         return Response({"token": str(token)}, status=status.HTTP_200_OK)
 
 
@@ -86,12 +89,18 @@ def _issue_mcp_access_token(
     user: User,
     *,
     parent_expiry: int | float | None = None,
+    scopes=frozenset(MCP_DELEGATED_SCOPES),
     now_fn=None,
 ) -> AccessToken:
     """Issue MCP access that cannot remain valid beyond its app-token parent."""
     configured_lifetime = settings.MCP_ACCESS_TOKEN_LIFETIME_SECONDS
     if configured_lifetime <= 0:
         raise RuntimeError("MCP access-token lifetime must be positive.")
+    if (
+        not isinstance(scopes, (set, frozenset, tuple, list))
+        or any(not isinstance(scope, str) for scope in scopes)
+    ):
+        raise RuntimeError("MCP credential scopes are invalid.")
 
     token = AccessToken.for_user(user)
     now = (now_fn or timezone.now)()
@@ -120,6 +129,7 @@ def _issue_mcp_access_token(
         raise AuthenticationFailed("Application credential has no usable lifetime remaining.")
 
     token[CREDENTIAL_PURPOSE_CLAIM] = MCP_PURPOSE
+    token[MCP_SCOPES_CLAIM] = sorted(set(scopes))
     token["exp"] = delegated_expiry
     return token
 

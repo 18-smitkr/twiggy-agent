@@ -12,6 +12,35 @@ from rest_framework_simplejwt.authentication import JWTAuthentication
 APPLICATION_PURPOSE = "application"
 MCP_PURPOSE = "mcp"
 CREDENTIAL_PURPOSE_CLAIM = "credential_purpose"
+MCP_SCOPES_CLAIM = "credential_scopes"
+
+MCP_SCOPE_PROFILE = "mcp:profile:read"
+MCP_SCOPE_CATALOG = "mcp:catalog:read"
+MCP_SCOPE_CART = "mcp:cart:write"
+MCP_SCOPE_ORDER_READ = "mcp:orders:read"
+MCP_SCOPE_ORDER_PREVIEW = "mcp:orders:preview"
+MCP_SCOPE_ORDER_PLACE = "mcp:orders:place"
+MCP_SCOPE_ORDER_CANCEL = "mcp:orders:cancel"
+MCP_SCOPE_GRANT_EXECUTE = "mcp:grant:execute"
+
+MCP_EXTERNAL_SCOPES = frozenset({
+    MCP_SCOPE_PROFILE,
+    MCP_SCOPE_CATALOG,
+    MCP_SCOPE_CART,
+    MCP_SCOPE_ORDER_READ,
+    MCP_SCOPE_ORDER_PREVIEW,
+    MCP_SCOPE_ORDER_PLACE,
+    MCP_SCOPE_ORDER_CANCEL,
+})
+MCP_DELEGATED_SCOPES = frozenset({
+    MCP_SCOPE_PROFILE,
+    MCP_SCOPE_CATALOG,
+    MCP_SCOPE_CART,
+    MCP_SCOPE_ORDER_READ,
+    MCP_SCOPE_ORDER_PREVIEW,
+    MCP_SCOPE_GRANT_EXECUTE,
+})
+MCP_KNOWN_SCOPES = MCP_EXTERNAL_SCOPES | MCP_DELEGATED_SCOPES
 
 _MCP_ALLOWED_EXACT = frozenset(
     {
@@ -31,6 +60,8 @@ _MCP_ALLOWED_PATTERNS = (
         ),
     ),
     ("POST", re.compile(r"\A/api/mcp/order-preview/\Z")),
+    ("POST", re.compile(r"\A/api/mcp/orders/place/\Z")),
+    ("POST", re.compile(r"\A/api/mcp/orders/[0-9]+/cancel/\Z")),
 )
 
 
@@ -65,7 +96,49 @@ class CredentialPurposePermission(BasePermission):
         if purpose != MCP_PURPOSE:
             return False
 
-        return _mcp_request_allowed(request)
+        return _mcp_request_allowed(request) and _mcp_scope_allowed(request, token)
+
+
+def _required_mcp_scope(request) -> str | None:
+    method = request.method.upper()
+    path = request.path
+    if method == "GET" and path == "/api/profile/":
+        return MCP_SCOPE_PROFILE
+    if method == "GET" and (
+        path == "/api/restaurants/"
+        or re.fullmatch(r"/api/restaurants/[^/]+/menu/", path)
+    ):
+        return MCP_SCOPE_CATALOG
+    if method == "GET" and path == "/api/cart/":
+        return MCP_SCOPE_CART
+    if method == "POST" and path == "/api/cart/items/":
+        return MCP_SCOPE_CART
+    if method == "GET" and re.fullmatch(r"/api/orders/[0-9]+/track/", path):
+        return MCP_SCOPE_ORDER_READ
+    if method == "POST" and path == "/api/mcp/order-preview/":
+        return MCP_SCOPE_ORDER_PREVIEW
+    if method == "POST" and path == "/api/mcp/orders/place/":
+        return MCP_SCOPE_ORDER_PLACE
+    if method == "POST" and re.fullmatch(r"/api/mcp/orders/[0-9]+/cancel/", path):
+        return MCP_SCOPE_ORDER_CANCEL
+    if method == "POST" and re.fullmatch(
+        r"/api/mcp/conversations/[0-9]+/pending-actions/[0-9]+/execute/", path
+    ):
+        return MCP_SCOPE_GRANT_EXECUTE
+    return None
+
+
+def _mcp_scope_allowed(request, token) -> bool:
+    raw_scopes = token.get(MCP_SCOPES_CLAIM)
+    if (
+        not isinstance(raw_scopes, list)
+        or any(not isinstance(scope, str) for scope in raw_scopes)
+        or len(raw_scopes) != len(set(raw_scopes))
+        or not set(raw_scopes).issubset(MCP_KNOWN_SCOPES)
+    ):
+        return False
+    required = _required_mcp_scope(request)
+    return required is not None and required in raw_scopes
 
 
 def _mcp_request_allowed(request) -> bool:
@@ -100,6 +173,7 @@ class MCPExecutionPermission(BasePermission):
             token is not None
             and token.get(CREDENTIAL_PURPOSE_CLAIM) == MCP_PURPOSE
             and _mcp_request_allowed(request)
+            and _mcp_scope_allowed(request, token)
         )
 
 

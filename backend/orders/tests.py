@@ -449,6 +449,65 @@ def test_order_list_detail_and_tracking_are_user_scoped() -> None:
 
 
 @pytest.mark.django_db
+@override_settings(
+    ORDER_STATUS_DURATIONS_SECONDS={
+        "PLACED": 0,
+        "ACCEPTED": 0,
+        "PREPARING": 0,
+        "OUT_FOR_DELIVERY": 0,
+    }
+)
+def test_status_simulator_updates_my_orders_and_tracking_views() -> None:
+    dish, _, _, user = make_dish()
+    order = Order.objects.create(
+        user=user,
+        restaurant=dish.restaurant,
+        subtotal=Decimal("10.00"),
+        delivery_fee=Decimal("0.00"),
+        total=Decimal("10.00"),
+        status_updated_at=timezone.now() - timedelta(days=1),
+    )
+    client = auth_client(user)
+    expected = [
+        Order.Status.ACCEPTED,
+        Order.Status.PREPARING,
+        Order.Status.OUT_FOR_DELIVERY,
+        Order.Status.DELIVERED,
+    ]
+
+    for expected_status in expected:
+        assert advance_due_orders() == 1
+        assert client.get("/api/orders/").data[0]["status"] == expected_status
+        assert client.get(f"/api/orders/{order.pk}/track/").data["status"] == expected_status
+
+
+@pytest.mark.django_db
+@override_settings(
+    ORDER_STATUS_DURATIONS_SECONDS={
+        "PLACED": 0,
+        "ACCEPTED": 0,
+        "PREPARING": 0,
+        "OUT_FOR_DELIVERY": 0,
+    }
+)
+def test_status_simulator_never_advances_cancelled_orders() -> None:
+    dish, _, _, user = make_dish()
+    order = Order.objects.create(
+        user=user,
+        restaurant=dish.restaurant,
+        status=Order.Status.CANCELLED,
+        subtotal=Decimal("10.00"),
+        delivery_fee=Decimal("0.00"),
+        total=Decimal("10.00"),
+        status_updated_at=timezone.now() - timedelta(days=1),
+    )
+
+    assert advance_due_orders() == 0
+    order.refresh_from_db()
+    assert order.status == Order.Status.CANCELLED
+
+
+@pytest.mark.django_db
 def test_user_can_cancel_only_placed_or_accepted_orders() -> None:
     dish, _, _, user = make_dish()
     restaurant = dish.restaurant

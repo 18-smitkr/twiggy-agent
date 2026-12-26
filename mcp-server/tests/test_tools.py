@@ -18,8 +18,19 @@ from mcp.server.mcpserver.context import Context
 TEST_DJANGO_SIGNING_KEY = "test-only-simplejwt-signing-key-not-a-production-secret"
 
 
-def jwt(user_id: int, purpose: str = "mcp") -> str:
-    payload = base64.urlsafe_b64encode(json.dumps({"user_id": user_id, "exp": 4_000_000_000, "credential_purpose": purpose}).encode()).decode().rstrip("=")
+EXTERNAL_SCOPES = [
+    "mcp:profile:read", "mcp:catalog:read", "mcp:cart:write", "mcp:orders:read",
+    "mcp:orders:preview", "mcp:orders:place", "mcp:orders:cancel",
+]
+
+
+def jwt(user_id: int, purpose: str = "mcp", scopes=None) -> str:
+    payload = base64.urlsafe_b64encode(json.dumps({
+        "user_id": user_id,
+        "exp": 4_000_000_000,
+        "credential_purpose": purpose,
+        "credential_scopes": EXTERNAL_SCOPES if scopes is None else scopes,
+    }).encode()).decode().rstrip("=")
     return f"header.{payload}.signature"
 
 
@@ -124,16 +135,19 @@ async def test_exact_eight_tools_and_request_forwarding():
             "params": {"name": "place_order", "arguments": {"confirmation_id": "confirmed-by-django"}},
         })
         assert place.status_code == 200
-        assert requests[-1][1] == "/api/mcp/order-preview/"
-        assert "application_confirmation_required" in place.text
+        assert requests[-1] == (
+            "POST", "/api/mcp/orders/place/", f"Bearer {jwt(5)}",
+            {"confirmation_id": "confirmed-by-django"},
+        )
 
         cancel = await client.post("/mcp", headers=headers, json={
             "jsonrpc": "2.0", "id": 32, "method": "tools/call",
             "params": {"name": "cancel_order", "arguments": {"order_id": 12}},
         })
         assert cancel.status_code == 200
-        assert requests[-1][1] == "/api/mcp/order-preview/"
-        assert "application_confirmation_required" in cancel.text
+        assert requests[-1] == (
+            "POST", "/api/mcp/orders/12/cancel/", f"Bearer {jwt(5)}", {},
+        )
 
         # A request-scoped execution grant reaches only the bound call and the
         # dedicated Django execution route; no model argument authorizes it.
@@ -280,6 +294,7 @@ async def test_valid_django_simplejwt_is_received_validated_and_forwarded():
             "user_id": 42,
             "token_type": "access",
             "credential_purpose": "mcp",
+            "credential_scopes": EXTERNAL_SCOPES,
             "exp": int(time.time()) + 3600,
         },
         TEST_DJANGO_SIGNING_KEY,
