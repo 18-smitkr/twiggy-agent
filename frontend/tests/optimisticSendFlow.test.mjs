@@ -19,6 +19,8 @@ test('chat optimistically renders and clears the captured draft before awaiting 
 
 test('chat reconciles server IDs, keeps uncertain text, and protects newer drafts', () => {
   assert.match(send, /reconcileSuccessfulMessage\(/)
+  assert.match(send, /postConversationMessageStream\(/)
+  assert.match(send, /crypto\.randomUUID\(\)/)
   assert.match(send, /markOptimisticUncertain\(/)
   assert.match(send, /invalidateQueries\(\{ queryKey: messageQueryKey\(id\), exact: true \}\)/)
   assert.match(send, /draftRevision\.current === submittedDraftRevision/)
@@ -26,10 +28,11 @@ test('chat reconciles server IDs, keeps uncertain text, and protects newer draft
   assert.match(send, /if \(currentConversationId\.current === null\)/)
   assert.match(send, /if \(currentConversationId\.current === id && response\.pending_action_id/)
   assert.doesNotMatch(send, /catch[\s\S]*?void send\(/)
+  assert.doesNotMatch(send, /post<.*messages\//)
   assert.match(app, /uncertainMessageIds\.has\(m\.id\)[\s\S]*?message-send-status/)
 })
 
 test('history requests remain keyed to their own conversation', () => {
   assert.match(app, /queryKey: messageQueryKey\(conversationId\)/)
-  assert.match(app, /messages\.map\(message => message\.id\)/)
+  assert.match(app, /displayMessages\.map\(message => message\.id\)/)
 })

@@ -5,21 +5,26 @@ import { useQuery, useQueryClient } from '@tanstack/react-query'
 import { useGSAP } from '@gsap/react'
 import gsap from 'gsap'
 import { ArrowLeft, ArrowRight, Check, CheckCircle2, ChefHat, ChevronDown, CircleHelp, Clock3, Compass, LogOut, MapPin, Menu, MessageCircle, Minus, Plus, Send, Settings2, ShoppingBag, Sparkles, UtensilsCrossed, X } from 'lucide-react'
-import { api, post, patch, del, tokens, type Cart, type Conversation, type Dish, type Message, type Order, type Preview, type Profile, type Restaurant } from './api'
+import { API_BASE, api, post, patch, del, refreshAccess, tokens, type Cart, type Conversation, type Dish, type Message, type Order, type Preview, type Profile, type Restaurant } from './api'
 import { SafeMarkdown } from './SafeMarkdown'
 import { cartReviewState } from './cartReview.js'
 import { checkoutAction, claimRequest, previewIsExpired, releaseRequest, requestHighValueApproval } from './checkoutFlow.js'
 import type { ApprovalResponse } from './checkoutFlow.js'
 import { registrationErrors } from './authErrors.js'
 import { defaultDietaryFilter, dietaryFilterOptions, isDietaryFilterAllowed } from './dietaryFilter.js'
+import { consumeOrderStatusStream, isStatusTransition, rememberStatusEvent, updateOrderStatus, type OrderStatusEvent } from './orderStatusStream.js'
 import { createOptimisticMessage, findPersistedOptimistic, markOptimisticUncertain, mergeChatMessages, moveOptimisticMessage, reconcileMessages, reconcileSuccessfulMessage, removeOptimisticMessage } from './chatMessages.js'
 import type { OptimisticMessage } from './chatMessages.js'
+import { postConversationMessageStream } from './conversationStream'
+import { markProgressUncertain, mergeProgressEvent, type ToolProgress } from './sseProgress.js'
+import { orderOutcomeText, shouldShowDeliveryEta, shouldShowDeliveryTimeline } from './orderPresentation.js'
 
 const money = (v?: string | null) => v == null ? '—' : `₹${Number(v).toLocaleString('en-IN', { minimumFractionDigits: 0, maximumFractionDigits: 2 })}`
 const errorText = (e: unknown) => e instanceof Error ? e.message : 'Something went wrong. Please try again.'
 const queryKeys = { profile: ['profile'], cart: ['cart'], conversations: ['conversations'], orders: ['orders'], restaurants: ['restaurants'] }
 const messageQueryKey = (id: number | null) => ['conversation-messages', id] as const
 const EMPTY_MESSAGES: Message[] = []
+type LiveOrderStatusNotice = { eventId: string; conversationId: number; orderId: number; status: string; createdAt: number }
 
 export default function App() {
   const [authed, setAuthed] = useState(Boolean(tokens.access() || tokens.refresh()))
@@ -65,15 +70,99 @@ function Workspace({ onLogout, mobileMenu, setMobileMenu }: { onLogout: () => vo
   const [section, setSection] = useState<'genie' | 'discover' | 'orders' | 'profile'>('genie')
   const [conversationId, setConversationId] = useState<number | null>(null)
   const [preview, setPreview] = useState<Preview | null>(null)
-  const [successOrder, setSuccessOrder] = useState<Order | null>(null)
+  const [orderOutcome, setOrderOutcome] = useState<{ kind: 'placed' | 'cancelled'; order: Order } | null>(null)
   const [notice, setNotice] = useState('')
   const [cartOpen, setCartOpen] = useState(false)
+  const [liveOrderStatusNotices, setLiveOrderStatusNotices] = useState<LiveOrderStatusNotice[]>([])
   const page = useRef<HTMLDivElement>(null)
   const sidebar = useRef<HTMLElement>(null)
   const qc = useQueryClient()
   const profile = useQuery({ queryKey: queryKeys.profile, queryFn: () => api<Profile>('/profile/') })
   const cart = useQuery({ queryKey: queryKeys.cart, queryFn: () => api<Cart>('/cart/') })
   const conversations = useQuery({ queryKey: queryKeys.conversations, queryFn: () => api<Conversation[]>('/conversations/') })
+  const orders = useQuery({ queryKey: queryKeys.orders, queryFn: () => api<Order[]>('/orders/') })
+  const knownOrderStatuses = useRef(new Map<number, string>())
+  const seenOrderStatusEvents = useRef(new Set<string>())
+  const lastOrderStatusEventId = useRef('')
+  useEffect(() => {
+    for (const order of orders.data ?? []) knownOrderStatuses.current.set(order.id, order.status)
+  }, [orders.data])
+  useEffect(() => {
+    if (!orders.isSuccess) return
+    const controller = new AbortController()
+    let retryDelay = 1000
+    let retryTimer: ReturnType<typeof setTimeout> | undefined
+
+    const waitToReconnect = (milliseconds: number) => new Promise<void>(resolve => {
+      const onAbort = () => {
+        if (retryTimer !== undefined) clearTimeout(retryTimer)
+        resolve()
+      }
+      controller.signal.addEventListener('abort', onAbort, { once: true })
+      retryTimer = setTimeout(() => {
+        controller.signal.removeEventListener('abort', onAbort)
+        resolve()
+      }, milliseconds)
+    })
+
+    async function connect() {
+      while (!controller.signal.aborted) {
+        try {
+          await consumeOrderStatusStream({
+            apiBase: API_BASE,
+            accessToken: tokens.access(),
+            lastEventId: lastOrderStatusEventId.current,
+            signal: controller.signal,
+            onEvent: ({ id, type, data }: { id: string; type: string; data: OrderStatusEvent }) => {
+              if (type !== 'order_status' || !data || !rememberStatusEvent(seenOrderStatusEvents.current, id)) return
+              lastOrderStatusEventId.current = id
+              const previousStatus = knownOrderStatuses.current.get(data.order_id)
+              const transitioned = isStatusTransition(previousStatus, data)
+              knownOrderStatuses.current.set(data.order_id, data.status)
+              void qc.cancelQueries({ queryKey: queryKeys.orders, exact: true }).then(() => {
+                const cached = qc.getQueryData<Order[]>(queryKeys.orders)
+                if (cached?.some(order => order.id === data.order_id)) {
+                  qc.setQueryData<Order[]>(queryKeys.orders, updateOrderStatus(cached, data))
+                } else {
+                  void qc.invalidateQueries({ queryKey: queryKeys.orders, exact: true })
+                }
+              })
+              if (transitioned && data.conversation_id !== null) {
+                setLiveOrderStatusNotices(current => [
+                  ...current.filter(item => item.eventId !== id).slice(-19),
+                  { eventId: id, conversationId: data.conversation_id!, orderId: data.order_id, status: data.status, createdAt: Date.now() },
+                ])
+              }
+            },
+          })
+          retryDelay = 1000
+        } catch (error) {
+          if (controller.signal.aborted) return
+          const status = typeof error === 'object' && error !== null && 'status' in error
+            ? Number((error as { status: unknown }).status)
+            : 0
+          if (status === 401) {
+            if (!await refreshAccess()) {
+              tokens.clear()
+              window.dispatchEvent(new Event('twiggy:auth-expired'))
+              return
+            }
+          } else if (status === 403) {
+            setNotice('Live order updates are unavailable for this account. Refresh My Orders to check the latest status.')
+            return
+          }
+        }
+        await waitToReconnect(retryDelay)
+        retryDelay = Math.min(retryDelay * 2, 30000)
+      }
+    }
+
+    void connect()
+    return () => {
+      controller.abort()
+      if (retryTimer !== undefined) clearTimeout(retryTimer)
+    }
+  }, [orders.isSuccess, qc])
   useGSAP(() => { const main = page.current?.querySelector<HTMLElement>('.workspace-main'); if (!main) return; const reduced = window.matchMedia('(prefers-reduced-motion: reduce)').matches; gsap.fromTo(main, { opacity: reduced ? 1 : 0, y: reduced ? 0 : 12 }, { opacity: 1, y: 0, duration: reduced ? 0 : 0.5, ease: 'power2.out' }) }, { scope: page, dependencies: [section], revertOnUpdate: true })
   useGSAP(() => { if (!sidebar.current || window.innerWidth > 700) return; gsap.to(sidebar.current, { x: mobileMenu ? 0 : -sidebar.current.offsetWidth - 8, duration: window.matchMedia('(prefers-reduced-motion: reduce)').matches ? 0 : 0.23, ease: 'power2.out' }) }, { scope: page, dependencies: [mobileMenu], revertOnUpdate: true })
   const newConversation = async () => {
@@ -96,16 +185,16 @@ function Workspace({ onLogout, mobileMenu, setMobileMenu }: { onLogout: () => vo
     {mobileMenu && <button className="mobile-scrim" aria-label="Close navigation" onClick={() => setMobileMenu(false)} />}
     <aside ref={sidebar} className={`sidebar ${mobileMenu ? 'sidebar-open' : ''}`}><Link to="/" className="brand"><span className="brand-mark"><Sparkles size={19} /></span><span>twiggy<span className="brand-light"> genie</span></span></Link><button className="new-chat" onClick={newConversation}><Plus size={17} /> New conversation <span>⌘ K</span></button><div className="side-label">YOUR SPACE</div><nav className="main-nav"><button className={section === 'discover' ? 'selected' : ''} onClick={() => nav('discover')}><Compass size={18} /> Discover <span className="nav-dot" /></button><button className={section === 'genie' ? 'selected' : ''} onClick={() => nav('genie')}><MessageCircle size={18} /> Genie chat</button><button className={section === 'orders' ? 'selected' : ''} onClick={() => nav('orders')}><ShoppingBag size={18} /> My orders</button></nav><div className="side-label history-label">RECENT CONVERSATIONS <button aria-label="New conversation" onClick={newConversation}><Plus size={14} /></button></div><div className="history-list">{conversations.data?.slice(0, 8).map(c => <button key={c.id} title={c.title} className={`history-item ${c.id === conversationId ? 'history-active' : ''}`} onClick={() => selectConversation(c)}><span className="history-icon">↗</span>{c.title}</button>)}{conversations.isLoading && <span className="muted tiny">Loading conversations…</span>}{conversations.data?.length === 0 && <span className="muted tiny">Your conversations will appear here.</span>}</div><div className="sidebar-bottom"><button className="profile-button" onClick={() => nav('profile')}><div className="avatar">{profile.data?.first_name?.[0] || profile.data?.username?.[0] || 'G'}</div><div className="profile-mini"><strong>{profile.data?.first_name || profile.data?.username || 'Your profile'}</strong><span>{profile.data?.city || 'Add your city'}</span></div><Settings2 size={17} /></button><button className="logout-link" onClick={onLogout}><LogOut size={15} /> Sign out</button></div></aside>
     <main className="workspace-main"><header className="topbar"><button className="mobile-menu-btn icon-btn" aria-label="Open navigation" onClick={() => setMobileMenu(true)}><Menu size={20} /></button><div className="breadcrumb">{section === 'genie' ? <><span>Workspace</span><span className="crumb-slash">/</span><strong>{activeConversation?.title || 'Genie chat'}</strong></> : <strong>{section === 'discover' ? 'Discover' : section === 'orders' ? 'My orders' : 'Your profile'}</strong>}</div><button className="cart-shortcut" onClick={() => setCartOpen(true)}><ShoppingBag size={17} /><span>My bag</span><b>{cart.data?.total_item_count || 0}</b></button></header><div className="main-scroll">
-      {section === 'genie' && <ChatPage conversationId={conversationId} setConversationId={setConversationId} setPreview={setPreview} setNotice={setNotice} onDiscover={() => setSection('discover')} />}
+      {section === 'genie' && <ChatPage conversationId={conversationId} setConversationId={setConversationId} setPreview={setPreview} setNotice={setNotice} onDiscover={() => setSection('discover')} liveOrderStatusNotices={liveOrderStatusNotices} />}
       {section === 'discover' && <DiscoverPage onNotice={setNotice} profile={profile.data} profileLoading={profile.isLoading} profileError={profile.isError} onOpenProfile={() => nav('profile')} />}
-      {section === 'orders' && <OrdersPage onNotice={setNotice} setSuccessOrder={setSuccessOrder} />}
+      {section === 'orders' && <OrdersPage onNotice={setNotice} onCancellationStart={() => setOrderOutcome(null)} onCancellationSuccess={order => setOrderOutcome({ kind: 'cancelled', order })} />}
       {section === 'profile' && <ProfilePage />}
     </div></main>
     <CartColumn cart={cart.data} onCheckout={() => void startCheckout()} onNotice={setNotice} />
     <CartPanel cart={cart.data} open={cartOpen} onClose={() => setCartOpen(false)} onCheckout={() => void startCheckout()} onNotice={setNotice} />
     {preview && <CheckoutModal preview={preview} conversationId={conversationId} setPreview={setPreview} onClose={() => setPreview(null)} onSuccess={async (order, assistantMessage) => {
       setPreview(null)
-      setSuccessOrder(order)
+      setOrderOutcome({ kind: 'placed', order })
       if (conversationId) {
         const key = messageQueryKey(conversationId)
         qc.setQueryData<Message[]>(key, previous => reconcileMessages(previous ?? [], [assistantMessage]))
@@ -116,16 +205,36 @@ function Workspace({ onLogout, mobileMenu, setMobileMenu }: { onLogout: () => vo
         ...(conversationId ? [qc.invalidateQueries({ queryKey: messageQueryKey(conversationId), exact: true })] : []),
       ])
     }} onError={setNotice} />}
-    {successOrder && <SuccessModal order={successOrder} onClose={() => setSuccessOrder(null)} />}
+    {orderOutcome && <OrderOutcomeModal kind={orderOutcome.kind} order={orderOutcome.order} onClose={() => setOrderOutcome(null)} />}
     {notice && <div className="toast" role="status"><CircleHelp size={17} />{notice}<button onClick={() => setNotice('')} aria-label="Dismiss"><X size={16} /></button></div>}
   </div>
 }
 
-function ChatPage({ conversationId, setConversationId, setPreview, setNotice, onDiscover }: { conversationId: number | null; setConversationId: (id: number) => void; setPreview: (p: Preview) => void; setNotice: (s: string) => void; onDiscover: () => void }) {
+function storedToolTrace(trace: Message['tool_trace']): ToolProgress[] {
+  return (trace ?? []).reduce<ToolProgress[]>(
+    (events, event, index) => mergeProgressEvent(events, { ...event, sequence: index + 1 }),
+    [],
+  )
+}
+
+function ToolTrace({ events }: { events: ToolProgress[] }) {
+  if (events.length === 0) return null
+  return <div className="tool-trace" aria-label="Genie activity">
+    <span className="tool-trace-title">Genie activity</span>
+    {events.map(event => <div key={event.sequence} className={`tool-trace-item tool-trace-${event.status}`}>
+      <i aria-hidden="true" />
+      <span>{event.label}</span>
+      <small>{event.status === 'started' ? 'In progress' : event.status === 'completed' ? 'Done' : event.status === 'failed' ? 'Could not finish' : 'Status unavailable'}</small>
+    </div>)}
+  </div>
+}
+
+function ChatPage({ conversationId, setConversationId, setPreview, setNotice, onDiscover, liveOrderStatusNotices }: { conversationId: number | null; setConversationId: (id: number) => void; setPreview: (p: Preview) => void; setNotice: (s: string) => void; onDiscover: () => void; liveOrderStatusNotices: LiveOrderStatusNotice[] }) {
   const [draft, setDraft] = useState('')
   const [busy, setBusy] = useState(false)
   const [sendingConversationId, setSendingConversationId] = useState<number | null>(null)
   const [optimisticMessages, setOptimisticMessages] = useState<OptimisticMessage[]>([])
+  const [streamActivity, setStreamActivity] = useState<{ optimisticId: number; conversationId: number | null; events: ToolProgress[] } | null>(null)
   const sending = useRef(false)
   const draftRevision = useRef(0)
   const currentConversationId = useRef(conversationId)
@@ -150,6 +259,26 @@ function ChatPage({ conversationId, setConversationId, setPreview, setNotice, on
     () => mergeChatMessages(serverMessages, optimisticMessages, conversationId),
     [serverMessages, optimisticMessages, conversationId],
   )
+  const visibleOrderNotices = useMemo(
+    () => liveOrderStatusNotices.filter(item => item.conversationId === conversationId),
+    [liveOrderStatusNotices, conversationId],
+  )
+  const displayMessages = useMemo(() => [
+    ...messages,
+    ...visibleOrderNotices.map(item => ({
+      id: `order-status:${item.eventId}`,
+      role: 'assistant' as const,
+      content: `Order #${item.orderId} is now ${item.status.replaceAll('_', ' ').toLowerCase()}.`,
+      created_at: new Date(item.createdAt).toISOString(),
+    })),
+  ], [messages, visibleOrderNotices])
+  const activeStreamActivity = streamActivity?.conversationId === conversationId ? streamActivity : null
+  const activePendingMessage = activeStreamActivity
+    ? optimisticMessages.find(item => item.message.id === activeStreamActivity.optimisticId)
+    : undefined
+  const activeStreamMessageId = activePendingMessage
+    ? findPersistedOptimistic(activePendingMessage, serverMessages)?.id ?? activePendingMessage.message.id
+    : null
   const uncertainMessageIds = useMemo(() => {
     const ids = new Set<number>()
     for (const pending of optimisticMessages) {
@@ -158,14 +287,14 @@ function ChatPage({ conversationId, setConversationId, setPreview, setNotice, on
     }
     return ids
   }, [optimisticMessages, serverMessages, conversationId])
-  const messageAnimationKey = messages.map(message => message.id).join(':')
+  const messageAnimationKey = displayMessages.map(message => message.id).join(':')
   useGSAP(() => {
     const rows = area.current?.querySelectorAll<HTMLElement>('.message-row')
     if (!rows?.length) return
     const reduced = window.matchMedia('(prefers-reduced-motion: reduce)').matches
     gsap.fromTo(rows, { opacity: reduced ? 1 : 0, y: reduced ? 0 : 8 }, { opacity: 1, y: 0, duration: reduced ? 0 : 0.25, stagger: reduced ? 0 : 0.04, ease: 'power2.out' })
   }, { scope: area, dependencies: [messageAnimationKey], revertOnUpdate: true })
-  useEffect(() => { end.current?.scrollIntoView({ behavior: window.matchMedia('(prefers-reduced-motion: reduce)').matches ? 'auto' : 'smooth', block: 'end' }) }, [conversationId, messages, busy])
+  useEffect(() => { end.current?.scrollIntoView({ behavior: window.matchMedia('(prefers-reduced-motion: reduce)').matches ? 'auto' : 'smooth', block: 'end' }) }, [conversationId, displayMessages, busy])
   async function send(content?: string) {
     const submitted = (content ?? draft).trim()
     if (!submitted || sending.current) return
@@ -185,6 +314,8 @@ function ChatPage({ conversationId, setConversationId, setPreview, setNotice, on
       id === null || baseline !== undefined,
     )
     updateOptimisticMessages(current => [...current, optimistic])
+    const requestId = crypto.randomUUID()
+    setStreamActivity({ optimisticId: optimistic.message.id, conversationId, events: [] })
     try {
       if (!id) {
         const c = await post<Conversation>('/conversations/', { title: submitted.slice(0, 80) })
@@ -196,7 +327,14 @@ function ChatPage({ conversationId, setConversationId, setPreview, setNotice, on
           setConversationId(id)
         }
       }
-      const response = await post<{user_message: Message; assistant_message: Message; pending_action_id?: number; order_preview?: Preview['order_preview']; status?: string; expires_at?: string }>(`/conversations/${id}/messages/`, { content: submitted })
+      const response = await postConversationMessageStream(
+        id,
+        submitted,
+        requestId,
+        event => setStreamActivity(current => current?.optimisticId === optimistic.message.id
+          ? { ...current, conversationId: id, events: mergeProgressEvent(current.events, event) }
+          : current),
+      )
       const conversationKey = messageQueryKey(id)
       await queryClient.cancelQueries({ queryKey: conversationKey, exact: true })
       queryClient.setQueryData<Message[]>(conversationKey, previous => reconcileSuccessfulMessage(
@@ -205,10 +343,14 @@ function ChatPage({ conversationId, setConversationId, setPreview, setNotice, on
         [response.user_message, response.assistant_message],
       ))
       updateOptimisticMessages(current => removeOptimisticMessage(current, optimistic.message.id))
+      setStreamActivity(null)
       void queryClient.invalidateQueries({ queryKey: conversationKey, exact: true })
       if (currentConversationId.current === id && response.pending_action_id && response.order_preview) setPreview({ pending_action_id: response.pending_action_id, status: response.status || 'AWAITING_CONFIRMATION', expires_at: response.expires_at || '', order_preview: response.order_preview })
     } catch (e) {
       updateOptimisticMessages(current => markOptimisticUncertain(current, optimistic.message.id))
+      setStreamActivity(current => current?.optimisticId === optimistic.message.id
+        ? { ...current, events: markProgressUncertain(current.events) }
+        : current)
       if (id !== null) void queryClient.invalidateQueries({ queryKey: messageQueryKey(id), exact: true })
       if (currentConversationId.current === id && draftRevision.current === submittedDraftRevision) {
         setDraft(current => current || submitted)
@@ -222,7 +364,7 @@ function ChatPage({ conversationId, setConversationId, setPreview, setNotice, on
   }
   const starters = ['Find me something comforting', 'What’s good for a quick lunch?', 'Show me vegetarian favourites']
   return <div ref={area} className="chat-page"><div className="chat-topline"><div className="genie-presence"><span className="presence-orb"><Sparkles size={16} /></span><div><strong>Genie is here</strong><span>Ready when you are</span></div></div><div className="delivery-pill"><MapPin size={14} />{profile?.city || 'Set your location'}<ChevronDown size={14} /></div></div>
-    {messagesQuery.isLoading && conversationId !== null && messages.length === 0 ? <div className="conversation chat-loading" role="status">Loading this conversation…</div> : messagesQuery.isError && messages.length === 0 ? <div className="conversation chat-load-error" role="alert"><p>{errorText(messagesQuery.error)}</p><button className="soft-btn" onClick={() => void messagesQuery.refetch()}>Try again</button></div> : messages.length === 0 ? <div className="welcome"><div className="welcome-spark"><Sparkles size={19} /></div><span className="eyebrow">YOUR PERSONAL FOOD GENIE</span><h1>What sounds<br />good <em>today?</em></h1><p>Tell me what you’re in the mood for, and I’ll find something you’ll love.</p><div className="starter-grid">{starters.map((s, i) => <button key={s} className="starter-card" onClick={() => send(s)}><span>{['✳', '☼', '♡'][i]}</span>{s}<ArrowRight size={15} /></button>)}</div><button className="discover-inline" onClick={onDiscover}><Compass size={16} /> Browse restaurants instead</button></div> : <div className="conversation" aria-live="polite"><div className="date-chip">TODAY</div>{messages.map(m => <div key={m.id} className={`message-row ${m.role === 'user' ? 'message-user' : 'message-assistant'}`}><div className={`message-avatar ${m.role === 'user' ? 'user-avatar' : ''}`}>{m.role === 'user' ? (profile?.first_name?.[0] || profile?.username?.[0] || 'Y') : <Sparkles size={14} />}</div><div className="message-content"><div className="message-meta"><strong>{m.role === 'user' ? 'You' : 'Genie'}</strong><span>{new Date(m.created_at).toLocaleTimeString([], { hour: 'numeric', minute: '2-digit' })}</span></div>{m.role === 'assistant' ? <SafeMarkdown content={m.content} /> : <p className="message-bubble">{m.content}</p>}{uncertainMessageIds.has(m.id) && <span className="message-send-status" role="status">Send status uncertain. Your message may have been saved; check history before retrying.</span>}</div></div>)}{messagesQuery.isError && <div className="chat-inline-error" role="status">Could not refresh conversation history. Showing the latest available messages.<button onClick={() => void messagesQuery.refetch()}>Retry</button></div>}{busy && sendingConversationId === conversationId && <div className="message-row message-assistant" aria-label="Genie is thinking"><div className="message-avatar"><Sparkles size={14} /></div><div className="typing-bubble"><i /><i /><i /></div></div>}<div ref={end} /></div>}
+    {messagesQuery.isLoading && conversationId !== null && messages.length === 0 ? <div className="conversation chat-loading" role="status">Loading this conversation…</div> : messagesQuery.isError && messages.length === 0 ? <div className="conversation chat-load-error" role="alert"><p>{errorText(messagesQuery.error)}</p><button className="soft-btn" onClick={() => void messagesQuery.refetch()}>Try again</button></div> : messages.length === 0 ? <div className="welcome"><div className="welcome-spark"><Sparkles size={19} /></div><span className="eyebrow">YOUR PERSONAL FOOD GENIE</span><h1>What sounds<br />good <em>today?</em></h1><p>Tell me what you’re in the mood for, and I’ll find something you’ll love.</p><div className="starter-grid">{starters.map((s, i) => <button key={s} className="starter-card" onClick={() => send(s)}><span>{['✳', '☼', '♡'][i]}</span>{s}<ArrowRight size={15} /></button>)}</div><button className="discover-inline" onClick={onDiscover}><Compass size={16} /> Browse restaurants instead</button></div> : <div className="conversation" aria-live="polite"><div className="date-chip">TODAY</div>{displayMessages.map(m => <div key={m.id} className={`message-row ${m.role === 'user' ? 'message-user' : 'message-assistant'}`}><div className={`message-avatar ${m.role === 'user' ? 'user-avatar' : ''}`}>{m.role === 'user' ? (profile?.first_name?.[0] || profile?.username?.[0] || 'Y') : <Sparkles size={14} />}</div><div className="message-content"><div className="message-meta"><strong>{m.role === 'user' ? 'You' : 'Genie'}</strong><span>{new Date(m.created_at).toLocaleTimeString([], { hour: 'numeric', minute: '2-digit' })}</span></div>{m.role === 'assistant' ? <><SafeMarkdown content={m.content} /><ToolTrace events={storedToolTrace('tool_trace' in m ? m.tool_trace : undefined)} /></> : <><p className="message-bubble">{m.content}</p>{activeStreamMessageId === m.id && activeStreamActivity && <ToolTrace events={activeStreamActivity.events} />}</>}{typeof m.id === 'number' && uncertainMessageIds.has(m.id) && <span className="message-send-status" role="status">Send status uncertain. Your message may have been saved; check history before retrying.</span>}</div></div>)}{messagesQuery.isError && <div className="chat-inline-error" role="status">Could not refresh conversation history. Showing the latest available messages.<button onClick={() => void messagesQuery.refetch()}>Retry</button></div>}{busy && sendingConversationId === conversationId && <div className="message-row message-assistant" aria-label="Genie is thinking"><div className="message-avatar"><Sparkles size={14} /></div><div className="typing-bubble"><i /><i /><i /></div></div>}<div ref={end} /></div>}
       <div className="composer-wrap"><form className="composer" onSubmit={e => { e.preventDefault(); void send() }}><textarea aria-label="Message Genie" value={draft} onChange={e => { draftRevision.current += 1; setDraft(e.target.value) }} placeholder="Tell Genie what you’re craving…" rows={1} onKeyDown={e => { if (e.key === 'Enter' && !e.shiftKey) { e.preventDefault(); void send() } }} /><div className="composer-tools"><span><Sparkles size={13} /> Genie understands your preferences</span><button type="submit" className="send-btn" aria-label="Send message" disabled={!draft.trim() || busy}><Send size={16} /></button></div></form><span className="composer-legal">Genie can make mistakes. Always check dish details and allergens.</span></div>
     </div>
 }
@@ -335,13 +477,14 @@ function CheckoutModal({ preview, conversationId, onClose, onSuccess, onError, s
   return <div className="modal-overlay"><div className="checkout-modal" role="dialog" aria-modal="true" aria-labelledby="checkout-title"><header className="modal-header"><div><span className="eyebrow">ONE LAST LOOK</span><h2 id="checkout-title">Your order preview</h2></div><button className="icon-btn" onClick={onClose} aria-label="Close preview" disabled={busy}><X /></button></header><div className="preview-ribbon"><CheckCircle2 size={16} /> Details calculated by Twiggy</div>{p.restaurant?.name && <div className="preview-restaurant"><ChefHat size={17} /><strong>{p.restaurant.name}</strong></div>}<div className="preview-lines">{p.items?.map((item, i) => <div key={i}><span>{item.quantity} × {item.dish_name || item.name || 'Dish'}</span><strong>{money(item.line_total || item.unit_price || item.price)}</strong></div>)}</div><div className="preview-totals"><div><span>Subtotal</span><strong>{money(p.subtotal)}</strong></div><div><span>Delivery</span><strong>{money(p.delivery_fee)}</strong></div><div className="grand-total"><span>Total</span><strong>{money(p.total)}</strong></div></div><div className="preview-delivery"><MapPin size={16} /><div><strong>Delivering to</strong><span>{p.delivery_address || 'Address on your profile'}</span></div>{p.estimated_delivery_minutes && <em>{p.estimated_delivery_minutes} min</em>}</div>{highValue && !approvalRecorded && <label className="approval-check"><input type="checkbox" checked={approved} onChange={e => setApproved(e.target.checked)} /><span><strong>Approve this high-value order</strong><small>Please review the total carefully before proceeding.</small></span></label>}{(!highValue || approvalRecorded) && <label className="approval-check final-check"><input type="checkbox" checked={confirmed} onChange={e => setConfirmed(e.target.checked)} /><span><strong>I confirm this order</strong><small>This submits the order to the restaurant.</small></span></label>}{error && <p className="form-error" role="alert">{error}</p>}{expired && <p className="form-error" role="alert">This order preview has expired. Refresh it before continuing.</p>}{(mustRefresh || expired) && <button className="soft-btn refresh-preview" onClick={() => void refreshPreview()} disabled={busy || refreshing}>{refreshing ? 'Refreshing preview…' : 'Refresh order preview'}</button>}<div className="checkout-actions"><button className="soft-btn" onClick={onClose} disabled={busy}>Keep browsing</button><button className="primary-btn" onClick={() => void execute()} disabled={busy || mustRefresh || expired || !conversationId || !approved || ((highValue && !approvalRecorded) ? false : !confirmed)}>{busy ? (highValue && !approvalRecorded ? 'Saving approval…' : 'Confirming…') : highValue && !approvalRecorded ? 'Approve high-value order' : 'Confirm order'}{!busy && <ArrowRight size={16} />}</button></div><p className="preview-expiry">{expired ? 'Preview expired' : `Preview expires ${new Date(preview.expires_at).toLocaleTimeString([], { hour: 'numeric', minute: '2-digit' })}`}</p></div></div>
 }
 
-function SuccessModal({ order, onClose }: { order: Order; onClose: () => void }) {
+function OrderOutcomeModal({ kind, order, onClose }: { kind: 'placed' | 'cancelled'; order: Order; onClose: () => void }) {
   const dialog = useRef<HTMLDivElement>(null)
   useGSAP(() => { const root = dialog.current; const check = root?.querySelector<HTMLElement>('.success-check'); if (!root || !check) return; const copy = root.querySelectorAll<HTMLElement>('.success-copy > *'); const ctx = gsap.context(() => { const reduce = window.matchMedia('(prefers-reduced-motion: reduce)').matches; gsap.fromTo(check, { scale: reduce ? 1 : 0.65, opacity: reduce ? 1 : 0 }, { scale: 1, opacity: 1, duration: reduce ? 0 : 0.5, ease: 'back.out(1.8)' }); if (!reduce && copy.length) gsap.fromTo(copy, { opacity: 0, y: 8 }, { opacity: 1, y: 0, stagger: 0.06, delay: 0.12, duration: 0.3 }) }, root); return () => ctx.revert() }, { scope: dialog })
-  return <div className="modal-overlay"><div ref={dialog} className="success-modal" role="dialog" aria-modal="true"><div className="success-check"><Check size={26} /></div><div className="success-copy"><span className="eyebrow">IT’S OFFICIALLY ON ITS WAY</span><h2>Order placed<br /><em>with love.</em></h2><p>Your order <strong>#{order.id}</strong> is confirmed at {order.restaurant_name}.</p><div className="success-detail"><Clock3 size={17} /><span>Estimated delivery</span><strong>{order.estimated_delivery_minutes ? `${order.estimated_delivery_minutes} min` : 'Coming soon'}</strong></div><div className="success-detail"><ShoppingBag size={17} /><span>Order total</span><strong>{money(order.total)}</strong></div><button className="primary-btn wide" onClick={onClose}>Lovely, thank you <ArrowRight size={16} /></button></div></div></div>
+  const outcome = orderOutcomeText(kind, order)
+  return <div className="modal-overlay"><div ref={dialog} className="success-modal" role="dialog" aria-modal="true"><div className="success-check"><Check size={26} /></div><div className="success-copy"><span className="eyebrow">{outcome.eyebrow}</span><h2>{kind === 'placed' ? <>Order placed<br /><em>with love.</em></> : <>Order<br /><em>cancelled.</em></>}</h2><p>{outcome.message}</p>{shouldShowDeliveryEta(kind, order.status) && <div className="success-detail"><Clock3 size={17} /><span>Estimated delivery</span><strong>{order.estimated_delivery_minutes ? `${order.estimated_delivery_minutes} min` : 'Coming soon'}</strong></div>}<div className="success-detail"><ShoppingBag size={17} /><span>Order total</span><strong>{money(order.total)}</strong></div><button className="primary-btn wide" onClick={onClose}>{outcome.button} <ArrowRight size={16} /></button></div></div></div>
 }
 
-function OrdersPage({ onNotice, setSuccessOrder }: { onNotice: (s: string) => void; setSuccessOrder: (o: Order) => void }) {
+function OrdersPage({ onNotice, onCancellationStart, onCancellationSuccess }: { onNotice: (s: string) => void; onCancellationStart: () => void; onCancellationSuccess: (order: Order) => void }) {
   const page = useRef<HTMLElement>(null)
   const orders = useQuery({ queryKey: queryKeys.orders, queryFn: () => api<Order[]>('/orders/') })
   const [tracking, setTracking] = useState<number | null>(null)
@@ -350,10 +493,16 @@ function OrdersPage({ onNotice, setSuccessOrder }: { onNotice: (s: string) => vo
   const [conversationId, setConversationId] = useState<number | null>(null)
   const qc = useQueryClient()
   const steps = ['PLACED', 'ACCEPTED', 'PREPARING', 'OUT_FOR_DELIVERY', 'DELIVERED']
+  useEffect(() => {
+    const current = orders.data?.find(order => order.id === tracking)
+    if (current) setTrackingData(previous => previous && previous.status !== current.status
+      ? { ...previous, status: current.status }
+      : previous)
+  }, [orders.data, tracking])
   useGSAP(() => { const line = trackingData ? page.current?.querySelector<HTMLElement>('.tracking-line') : null; if (!line || !trackingData) return; const reduced = window.matchMedia('(prefers-reduced-motion: reduce)').matches; const current = Math.max(0, steps.indexOf(trackingData.status)); gsap.fromTo(line, { scaleX: 0 }, { scaleX: current / (steps.length - 1), duration: reduced ? 0 : 0.45, ease: 'power2.out', transformOrigin: 'left center' }) }, { scope: page, dependencies: [tracking, trackingData?.status], revertOnUpdate: true })
   async function track(id: number) { if (tracking === id) { setTracking(null); return }; try { const d = await api<{status: string; created_at: string; status_updated_at: string}>(`/orders/${id}/track/`); setTracking(id); setTrackingData(d) } catch (e) { onNotice(errorText(e)) } }
-  async function cancel() { if (!cancelOrder) return; try { let cid = conversationId; if (!cid) { const c = await post<Conversation>('/conversations/', { title: `Cancel order #${cancelOrder.id}` }); cid = c.id; setConversationId(cid) }; const p = await post<{pending_action_id: number}>(`/conversations/${cid}/orders/${cancelOrder.id}/cancellation-previews/`); const r = await post<{order: Order}>(`/conversations/${cid}/pending-actions/${p.pending_action_id}/confirm-cancellation/`); setCancelOrder(null); setSuccessOrder(r.order); await qc.invalidateQueries({ queryKey: queryKeys.orders }) } catch (e) { setCancelOrder(null); onNotice(errorText(e)) } }
-  return <section ref={page} className="orders-page"><div className="page-heading"><div><span className="eyebrow">FROM OUR KITCHEN TO YOUR DOOR</span><h1>My orders</h1><p>Every good meal has a story. Here are yours.</p></div></div>{orders.isLoading ? <div className="order-skeleton" /> : orders.error ? <div className="empty-state"><CircleHelp /><h3>Orders aren’t available</h3><p>{errorText(orders.error)}</p></div> : orders.data?.length ? <div className="orders-list">{orders.data.map(o => <article key={o.id} className="order-card"><div className="order-card-top"><div className="order-restaurant-icon"><ChefHat size={19} /></div><div className="order-title"><h3>{o.restaurant_name}</h3><span>Order #{o.id} · {new Date(o.created_at).toLocaleDateString()}</span></div><span className={`status-badge status-${o.status.toLowerCase()}`}><i />{o.status.replaceAll('_', ' ')}</span></div><div className="order-card-body"><div className="order-items-text">{o.items?.map(i => `${i.quantity} × ${i.dish_name_snapshot}`).join(' · ') || 'Order details'}</div><strong>{money(o.total)}</strong></div><div className="order-actions"><button className="soft-btn" onClick={() => void track(o.id)}><MapPin size={14} />{tracking === o.id ? 'Hide tracking' : 'Track order'}</button>{['PLACED','ACCEPTED'].includes(o.status) && <button className="text-btn" onClick={() => setCancelOrder(o)}>Cancel order</button>}</div>{tracking === o.id && trackingData && <div className="tracking"><div className="tracking-line" />{steps.map((s, i) => <div className={`tracking-step ${steps.indexOf(trackingData.status) >= i ? 'tracking-done' : ''}`} key={s}><span>{steps.indexOf(trackingData.status) >= i ? <Check size={12} /> : null}</span><small>{s.replaceAll('_', ' ')}</small></div>)}</div>}</article>)}</div> : <div className="orders-empty"><div className="empty-illustration">♡</div><span className="eyebrow">YOUR NEXT GOOD MEAL STARTS HERE</span><h2>No orders just yet.</h2><p>When you find something delicious, your order will be waiting here.</p></div>}{cancelOrder && <div className="modal-overlay"><div className="checkout-modal confirm-cancel"><span className="eyebrow">CHANGE OF PLANS?</span><h2>Cancel this order?</h2><p>We’ll ask the restaurant to stop preparing your order. This may no longer be possible if it has progressed.</p><div className="cancel-order-summary"><strong>{cancelOrder.restaurant_name}</strong><span>Order #{cancelOrder.id} · {money(cancelOrder.total)}</span></div><div className="checkout-actions"><button className="soft-btn" onClick={() => setCancelOrder(null)}>Keep my order</button><button className="danger-btn" onClick={() => void cancel()}>Confirm cancellation</button></div></div></div>}</section>
+  async function cancel() { if (!cancelOrder) return; onCancellationStart(); try { let cid = conversationId; if (!cid) { const c = await post<Conversation>('/conversations/', { title: `Cancel order #${cancelOrder.id}` }); cid = c.id; setConversationId(cid) }; const p = await post<{pending_action_id: number}>(`/conversations/${cid}/orders/${cancelOrder.id}/cancellation-previews/`); const r = await post<{order: Order}>(`/conversations/${cid}/pending-actions/${p.pending_action_id}/confirm-cancellation/`); if (r.order.status !== 'CANCELLED') throw new Error('Cancellation could not be confirmed. Refresh My Orders to check the current status.'); setCancelOrder(null); if (tracking === r.order.id) { setTracking(null); setTrackingData(null) }; onCancellationSuccess(r.order); await qc.invalidateQueries({ queryKey: queryKeys.orders }) } catch (e) { setCancelOrder(null); onNotice(errorText(e)) } }
+  return <section ref={page} className="orders-page"><div className="page-heading"><div><span className="eyebrow">FROM OUR KITCHEN TO YOUR DOOR</span><h1>My orders</h1><p>Every good meal has a story. Here are yours.</p></div></div>{orders.isLoading ? <div className="order-skeleton" /> : orders.error ? <div className="empty-state"><CircleHelp /><h3>Orders aren’t available</h3><p>{errorText(orders.error)}</p></div> : orders.data?.length ? <div className="orders-list">{orders.data.map(o => <article key={o.id} className="order-card"><div className="order-card-top"><div className="order-restaurant-icon"><ChefHat size={19} /></div><div className="order-title"><h3>{o.restaurant_name}</h3><span>Order #{o.id} · {new Date(o.created_at).toLocaleDateString()}</span></div><span className={`status-badge status-${o.status.toLowerCase()}`}><i />{o.status.replaceAll('_', ' ')}</span></div><div className="order-card-body"><div className="order-items-text">{o.items?.map(i => `${i.quantity} × ${i.dish_name_snapshot}`).join(' · ') || 'Order details'}</div><strong>{money(o.total)}</strong></div><div className="order-actions"><button className="soft-btn" onClick={() => void track(o.id)}><MapPin size={14} />{tracking === o.id ? 'Hide tracking' : 'Track order'}</button>{['PLACED','ACCEPTED'].includes(o.status) && <button className="text-btn" onClick={() => setCancelOrder(o)}>Cancel order</button>}</div>{tracking === o.id && trackingData && shouldShowDeliveryTimeline(o.status, trackingData.status) && <div className="tracking"><div className="tracking-line" />{steps.map((s, i) => <div className={`tracking-step ${steps.indexOf(trackingData.status) >= i ? 'tracking-done' : ''}`} key={s}><span>{steps.indexOf(trackingData.status) >= i ? <Check size={12} /> : null}</span><small>{s.replaceAll('_', ' ')}</small></div>)}</div>}</article>)}</div> : <div className="orders-empty"><div className="empty-illustration">♡</div><span className="eyebrow">YOUR NEXT GOOD MEAL STARTS HERE</span><h2>No orders just yet.</h2><p>When you find something delicious, your order will be waiting here.</p></div>}{cancelOrder && <div className="modal-overlay"><div className="checkout-modal confirm-cancel"><span className="eyebrow">CHANGE OF PLANS?</span><h2>Cancel this order?</h2><p>We’ll ask the restaurant to stop preparing your order. This may no longer be possible if it has progressed.</p><div className="cancel-order-summary"><strong>{cancelOrder.restaurant_name}</strong><span>Order #{cancelOrder.id} · {money(cancelOrder.total)}</span></div><div className="checkout-actions"><button className="soft-btn" onClick={() => setCancelOrder(null)}>Keep my order</button><button className="danger-btn" onClick={() => void cancel()}>Confirm cancellation</button></div></div></div>}</section>
 }
 
 function ProfilePage() {

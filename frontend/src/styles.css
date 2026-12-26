@@ -152,6 +152,13 @@
 .chat-inline-error { display: flex; justify-content: center; align-items: center; gap: 8px; margin: 2px 0 14px; color: #9a6654; font-size: 9px; }
 .chat-inline-error button { border: 0; background: transparent; color: #c15f3e; font: inherit; text-decoration: underline; }
 .message-send-status { display: block; margin-top: 6px; color: #9a6654; font-size: 9px; line-height: 1.4; }
+.tool-trace { display: grid; gap: 5px; margin-top: 7px; padding: 8px 10px; border: 1px solid #eee8df; border-radius: 9px; background: #fffaf5; }
+.tool-trace-title { color: #9a6654; font-size: 8px; font-weight: 700; letter-spacing: .06em; text-transform: uppercase; }
+.tool-trace-item { display: flex; align-items: center; gap: 7px; color: #6e6d64; font-size: 9px; line-height: 1.35; }
+.tool-trace-item i { width: 6px; height: 6px; flex: none; border-radius: 50%; background: #d88764; }
+.tool-trace-item small { margin-left: auto; color: #99978d; font-size: 8px; white-space: nowrap; }
+.tool-trace-completed i { background: #76a17e; }
+.tool-trace-failed i, .tool-trace-uncertain i { background: #cc765b; }
 
 .desktop-cart-foot .primary-btn:disabled{background:#e8e6df;color:#77776f;box-shadow:inset 0 0 0 1px #d7d5cd;opacity:1}
 .field-error{color:#b64728;font-size:10px;font-weight:500;line-height:1.4}
