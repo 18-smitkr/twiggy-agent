@@ -41,6 +41,22 @@ def _restaurant_catalogue_queryset() -> QuerySet[Restaurant]:
     )
 
 
+def _matches_diet_filter(dish: Dish, diet_filter: str) -> bool:
+    if diet_filter == "all":
+        return True
+    if diet_filter == "veg":
+        return dish.is_veg and not dish.contains_egg
+    if diet_filter == "nonveg":
+        return not dish.is_veg
+    if diet_filter == "eggetarian":
+        return (dish.is_veg and not dish.contains_egg) or (
+            not dish.is_veg and dish.contains_egg
+        )
+    if diet_filter == "jain":
+        return dish.is_veg and not dish.contains_egg and dish.is_jain_friendly
+    return False
+
+
 class RestaurantListView(APIView):
     def get(self, request: Request) -> Response:
         params = RestaurantSearchQuerySerializer(
@@ -74,6 +90,10 @@ class RestaurantListView(APIView):
             except CartRuleViolation:
                 continue
             if "is_veg" in filters and dish.is_veg != filters["is_veg"]:
+                continue
+            if "diet_filter" in filters and not _matches_diet_filter(
+                dish, filters["diet_filter"]
+            ):
                 continue
             if effective_budget is not None and dish.price > effective_budget:
                 continue
@@ -149,6 +169,10 @@ class RestaurantMenuView(APIView):
             try:
                 validate_dish_for_user(user, dish)
             except CartRuleViolation:
+                continue
+            if "diet_filter" in filters and not _matches_diet_filter(
+                dish, filters["diet_filter"]
+            ):
                 continue
             dishes.append(dish)
         return Response(DishSerializer(dishes, many=True).data)

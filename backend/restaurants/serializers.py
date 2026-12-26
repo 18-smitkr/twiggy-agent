@@ -29,6 +29,10 @@ class RestaurantSearchQuerySerializer(StrictQuerySerializer):
     city = serializers.CharField(required=False, max_length=100, trim_whitespace=True)
     cuisine = serializers.CharField(required=False, max_length=100, trim_whitespace=True)
     is_veg = serializers.BooleanField(required=False)
+    diet_filter = serializers.ChoiceField(
+        required=False,
+        choices=("all", "veg", "nonveg", "eggetarian", "jain"),
+    )
     max_price = serializers.DecimalField(
         required=False,
         max_digits=10,
@@ -90,6 +94,10 @@ class RestaurantSearchQuerySerializer(StrictQuerySerializer):
 class RestaurantMenuQuerySerializer(StrictQuerySerializer):
     is_veg = serializers.BooleanField(required=False)
     is_jain_friendly = serializers.BooleanField(required=False)
+    diet_filter = serializers.ChoiceField(
+        required=False,
+        choices=("all", "veg", "nonveg", "eggetarian", "jain"),
+    )
     cuisine = serializers.CharField(required=False, max_length=100, trim_whitespace=True)
     max_price = serializers.DecimalField(
         required=False,

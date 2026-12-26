@@ -141,6 +141,68 @@ def test_restaurant_vegetarian_price_and_rating_filters_use_available_dishes() -
 
 
 @pytest.mark.django_db
+@pytest.mark.parametrize(
+    ("diet_filter", "expected_names"),
+    [
+        ("all", {"Plain veg", "Jain veg", "Egg dish", "Meat dish"}),
+        ("veg", {"Plain veg", "Jain veg"}),
+        ("nonveg", {"Egg dish", "Meat dish"}),
+        ("eggetarian", {"Plain veg", "Jain veg", "Egg dish"}),
+        ("jain", {"Jain veg"}),
+    ],
+)
+def test_dietary_browse_filter_applies_to_restaurant_and_menu_results(
+    diet_filter: str, expected_names: set[str]
+) -> None:
+    client = authenticated_client()
+    user = User.objects.get(username="catalogue-user")
+    user.diet = "nonveg"
+    user.save(update_fields=("diet",))
+    client.force_authenticate(user=user)
+    restaurant = make_restaurant(name="Dietary options")
+    make_dish(restaurant, name="Plain veg", is_jain_friendly=False)
+    make_dish(restaurant, name="Jain veg", is_jain_friendly=True)
+    make_dish(restaurant, name="Egg dish", is_veg=False, contains_egg=True)
+    make_dish(restaurant, name="Meat dish", is_veg=False, contains_egg=False)
+
+    restaurants = client.get(f"/api/restaurants/?diet_filter={diet_filter}")
+    menu = client.get(
+        f"/api/restaurants/{restaurant.id}/menu/?diet_filter={diet_filter}"
+    )
+
+    assert restaurants.status_code == 200
+    assert menu.status_code == 200
+    assert {item["name"] for item in menu.data} == expected_names
+    assert [item["id"] for item in restaurants.data] == [restaurant.id]
+    assert restaurants.data[0]["available_dish_count"] == len(expected_names)
+
+
+@pytest.mark.django_db
+def test_dietary_browse_filter_cannot_bypass_saved_diet_profile() -> None:
+    client = authenticated_client()
+    restaurant = make_restaurant(name="Profile protected")
+    make_dish(restaurant, name="Meat dish", is_veg=False)
+
+    restaurants = client.get("/api/restaurants/?diet_filter=nonveg")
+    menu = client.get(f"/api/restaurants/{restaurant.id}/menu/?diet_filter=nonveg")
+
+    assert restaurants.status_code == 200 and restaurants.data == []
+    assert menu.status_code == 200 and menu.data == []
+
+
+@pytest.mark.django_db
+def test_dietary_browse_filter_rejects_unknown_values() -> None:
+    client = authenticated_client()
+    restaurant = make_restaurant()
+
+    restaurants = client.get("/api/restaurants/?diet_filter=vegan")
+    menu = client.get(f"/api/restaurants/{restaurant.id}/menu/?diet_filter=vegan")
+
+    assert restaurants.status_code == 400
+    assert menu.status_code == 400
+
+
+@pytest.mark.django_db
 def test_delivery_estimate_uses_haversine_and_rounds_travel_up() -> None:
     estimate = estimate_delivery(
         user_latitude=Decimal("0"),
