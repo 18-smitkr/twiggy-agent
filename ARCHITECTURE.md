@@ -1,12 +1,237 @@
-# Twiggy system architecture
+# Twiggy Genie architecture
+
+## System overview
 
 ```mermaid
-flowchart TD
-    AI[External AI: Claude / ChatGPT] -->|MCP client, Bearer JWT| MCP[Twiggy MCP Server\nPython MCP SDK, Streamable HTTP /mcp]
-    MCP -->|Authenticated REST requests\nBearer JWT forwarded| API[Django Commerce API\nDRF and SimpleJWT]
-    API --> DB[(PostgreSQL)]
+flowchart LR
+  Browser[React app]
+  Edge[Nginx TLS edge and static files]
+  API[Django ASGI API and agent orchestration]
+  MCP[MCP Streamable HTTP server]
+  DB[(Persistent PostgreSQL)]
+  Worker[Order status simulator worker]
+  Provider[Configured model provider\nLive availability unverified]
+
+  Browser -->|HTTPS REST and SSE| Edge
+  Edge -->|/api, /admin, /health| API
+  Edge -->|/mcp| MCP
+  Edge -->|frontend assets| Browser
+  API -->|application/delegated credentials| MCP
+  MCP -->|authenticated HTTP commerce APIs| API
+  API --> DB
+  MCP --> API
+  Worker --> DB
+  API -->|model input and tool declarations| Provider
 ```
 
-The MCP server is a separate application in `mcp-server/`. It exposes eight commerce tools and communicates with Django exclusively over HTTP. It has no model imports or direct database connection. Django validates the JWT at `GET /api/profile/`, owns user isolation and business rules, and accesses PostgreSQL. The MCP server forwards the validated bearer token with each per-user API request.
+In local development, Vite serves React, Django serves API routes, and the MCP
+server is a separate process. The simulator is another process. The production
+Compose topology adds Nginx and PostgreSQL is an external persistent service;
+on managed hosting each container can be deployed as an equivalent web or
+worker process without Compose. The model provider is not a database or
+commerce authority. Live provider access was not verified in this audit.
 
-The public local MCP endpoint is `http://127.0.0.1:8001/mcp`; the Django API defaults to `http://127.0.0.1:8000`.
+## Data model and relationships
+
+```mermaid
+erDiagram
+  USER ||--|| CART : owns
+  CART ||--o{ CART_ITEM : contains
+  RESTAURANT ||--o{ DISH : offers
+  RESTAURANT ||--o{ CART : serves
+  DISH ||--o{ CART_ITEM : selected
+  USER ||--o{ ORDER : places
+  RESTAURANT ||--o{ ORDER : receives
+  ORDER ||--o{ ORDER_ITEM : snapshots
+  DISH o|--o{ ORDER_ITEM : source
+  USER ||--o{ ORDER_CONFIRMATION : owns
+  USER ||--o{ CONVERSATION : starts
+  CONVERSATION ||--o{ MESSAGE : stores
+  USER ||--o{ PENDING_ACTION : authorizes
+  CONVERSATION ||--o{ PENDING_ACTION : scopes
+  ORDER o|--o{ PENDING_ACTION : result_or_target
+```
+
+- `User` stores authentication, saved diet/allergens, city, budget, and
+  optional delivery coordinates. `Restaurant` and `Dish` hold the catalogue.
+- A user's one-to-one `Cart` owns `CartItem` rows. A cart has at most one
+  restaurant. Order item prices and names are copied as snapshots when an
+  order is committed.
+- `Order` is owned by one user and moves through the lifecycle states. An
+  `OrderConfirmation` stores a hash of the confirmation secret, owner, expiry,
+  cart and price snapshots, and consumption state.
+- `Conversation`, `Message`, and `PendingAction` hold persisted chat, safe tool
+  trace metadata, order confirmation state, and request-scoped execution
+  grants. G1 uses existing message metadata; G2 is computed from existing
+  delivered order rows; G3 emits status snapshots from existing orders. These
+  features do not add a preference or event table.
+- Restaurant and dish text is catalogue input and remains untrusted when it is
+  included in model context.
+
+## Authentication and authorization
+
+1. A browser user authenticates at Django and receives an application-purpose
+   signed access token. Django's `PurposeJWTAuthentication` and purpose
+   permissions reject MCP-purpose tokens on application-only endpoints.
+2. The public `POST /api/eval/token/` endpoint creates a fresh synthetic user
+   and returns a short-lived, signed MCP-purpose credential with the external
+   evaluation scopes. It does not issue an application confirmation token.
+3. When Genie needs MCP access, Django exchanges the authenticated application
+   token for a short-lived delegated MCP credential. Its server-signed scopes
+   exclude external place/cancel permissions. Ownership is checked again by
+   Django on every commerce operation.
+4. For an application-approved consequential action, Django issues a
+   single-use, expiring execution grant bound to user, conversation,
+   `PendingAction`, operation, and (for cancellation) target order. Django
+   consumes it atomically. Model arguments cannot mint or widen this grant.
+5. G3's `/api/orders/events/` requires an application-purpose credential and
+   returns only that user's order IDs and status fields. MCP tracking and
+   cancellation are independently owner-scoped.
+
+Local application-evaluation provisioning is a separate explicit opt-in and
+requires debug mode plus an exact dedicated local database name. Production
+settings disable this interface. The public evaluator token contract remains
+available subject to its normal throttle and external scope limitations.
+
+## MCP orchestration and confirmation
+
+`POST /api/eval/token/` and `/mcp` remain the public evaluator contracts.
+The Streamable HTTP server exposes exactly:
+
+`search_restaurants`, `get_menu`, `add_to_cart`, `view_cart`, `preview_order`,
+`place_order`, `track_order`, and `cancel_order`.
+
+The MCP server validates the signed credential and tool request, then calls
+Django over HTTP. It does not read the database or implement a parallel set of
+commerce rules. Django validates tool inputs, current catalogue availability,
+cart ownership, diet and allergens, price snapshots, order ownership, and
+eligible lifecycle states.
+
+For external MCP ordering, `preview_order` can return a server-generated,
+owner-bound confirmation ID and expiry for an eligible low-value cart. The ID
+is single-use and does not itself prove human consent. The external MCP client
+must obtain explicit user confirmation before calling `place_order`. Placement
+rechecks owner, expiry, replay state, current cart and prices, availability,
+restrictions, and then creates the order atomically. A replay is rejected.
+An external high-value preview has no confirmation ID and fails closed because
+the public MCP contract has no trusted separate-approval channel.
+
+Genie's application flow uses a persisted `PendingAction`: preview, separate
+high-value approval when required, and final explicit confirmation. Approval
+alone never places an order. The application confirmation flow revalidates
+the snapshot and uses a one-time grant for any MCP-backed execution. Order
+cancellation is similarly owner-scoped, state-limited, and concurrency-safe.
+
+## G1: incremental agent progress
+
+`POST /api/conversations/{id}/messages/stream/` is an authenticated SSE wrapper
+around the existing conversation turn. The agent emits provider-independent
+progress events when credential exchange, MCP discovery, and actual tool
+actions start, complete, or fail. Django stores an allowlisted trace with the
+assistant message; the frontend renders safe labels separately from assistant
+text. Tool arguments, raw tool results, prompts, credentials, and private
+reasoning are not emitted. Request IDs prevent duplicate execution and
+disconnects require history reconciliation rather than automatic resubmission.
+
+This is genuine application/tool progress streaming. The final assistant text
+arrives after the provider turn completes; provider-specific model token
+streaming is not implemented or claimed. Nginx disables buffering for the G1
+route.
+
+## G2: preference memory
+
+Before recommendation orchestration, Django derives a bounded summary from
+the authenticated user's own delivered orders. It counts frequently ordered
+dish and cuisine labels, limits the history read and summary size, and excludes
+cancelled orders, missing dish rows, and dishes that conflict with the user's
+current saved diet or allergen restrictions. It sends labels and counts only;
+descriptions and other users' orders are excluded. The summary is treated as
+untrusted input. The current request has priority, saved restrictions remain
+authoritative, and a cold-start user receives no invented memory. Memory never
+updates the profile.
+
+## G3: order status updates
+
+The separately supervised simulator advances due orders under database row
+locks and never advances cancelled orders. `/api/orders/events/` streams an
+initial owner-scoped status snapshot and later changes. Events are identified
+by order ID, status, and `status_updated_at`; reconnects send a current
+snapshot, and the frontend deduplicates stable event IDs before updating My
+Orders or the linked conversation. Nginx disables buffering and allows a long
+read timeout on this route. The feed polls PostgreSQL; it is not a broker-backed
+push bus, so its update delay follows the poll interval.
+
+## Security decisions and trade-offs
+
+- Django is the authority for identity, ownership, diet/allergen validation,
+  pricing, order confirmation, and lifecycle transitions. The MCP process is
+  stateless and HTTP-only.
+- External and delegated MCP credentials have different signed scopes. Genie
+  receives a narrow delegated credential; external evaluator credentials
+  cannot be substituted for application-purpose credentials.
+- Confirmation IDs are random, hashed at rest, short-lived, owner-bound, and
+  consumed once. Human intent is established by the client's explicit
+  confirmation interaction, not by possession of a preview ID.
+- High-value approval is a separate application step. Where that step cannot
+  be trusted through an external client, ordering fails closed.
+- Nginx is the public edge. Django accepts forwarded HTTPS only from the
+  configured proxy network; Uvicorn proxy-header parsing is disabled. Health
+  responses do not expose configuration or secrets.
+- The simulator and web processes are separate to avoid one worker per web
+  replica. Database locks protect concurrent status updates and order
+  mutations.
+- Preference memory is computed on demand rather than stored, which avoids a
+  second profile store but adds bounded database reads to recommendation
+  context construction.
+
+## Deployment architecture and limitations
+
+`deploy/production/compose.yaml` describes Nginx, Django ASGI, MCP, a separate
+simulator worker, and an external PostgreSQL service. Nginx serves React assets,
+terminates TLS, and routes `/api`, `/admin`, `/health`, and `/mcp`. PostgreSQL
+must be persistent and explicitly configured with TLS. Django does not apply
+migrations on web startup; operators review and apply them as a release step.
+The simulator has a separate restart policy and health check. Named static
+files are shared read-only with Nginx.
+
+The local Docker audit built both images, applied migrations to a dedicated
+test-only TLS PostgreSQL volume, and started all five services. Nginx syntax
+and health checks passed. G1 progress and G3 status progression were observed
+through the localhost Nginx proxy using synthetic data; the G1 provider adapter
+was deterministic and no provider request was made. The complete eight-tool
+MCP workflow was exercised through that proxy with synthetic credentials.
+This is local-container evidence only; no public deployment or cloud
+infrastructure was used.
+
+Manual SSE acceptance starts Django through Uvicorn ASGI rather than the
+development server command. The synthetic commerce flow was manually verified
+through preview, explicit confirmation, placement, and eligible-order
+cancellation. Cancellation reports its own UI outcome. The simulator and
+authenticated SSE were also verified to update synthetic orders automatically,
+without duplicate notifications after reconnect; cancelled orders do not
+advance. These checks do not establish public deployment or live-model status.
+
+Known limits and release gates:
+
+- The recorded offline evaluation is mocked and had 19 passes, 18 failures,
+  and 3 blocked/unobservable intents out of 40. Live model accuracy, token
+  usage, latency, cost, and availability are unverified.
+- The Compose production topology requires a deployment-provided PostgreSQL
+  endpoint and TLS files. Base image digests, resource limits, backup/restore,
+  monitoring, and secret-manager integration still need deployment-specific
+  review.
+- A public deployment, managed-host routing, real provider credentials, and
+  real-model tool behavior were not tested. External high-value MCP ordering
+  remains unavailable without a trusted separate-approval channel.
+- The competition brief defines a saved profile budget and price filters, but
+  does not require a hard checkout cap from the saved budget. The saved value
+  and explicit `max_price` are per-dish catalogue filters. The order preview
+  calculates subtotal, delivery fee, and final total, but neither the
+  conversation nor MCP preview contract carries a separate total-order budget
+  limit. An explicit full-order budget in chat is therefore not enforced as a
+  checkout cap; users must review the displayed total before confirming.
+- G3 polls PostgreSQL rather than using a durable message broker. A managed
+  host must support long-lived SSE connections and disable proxy buffering for
+  `/api/conversations/{id}/messages/stream/` and `/api/orders/events/`.
+- The local Docker verification used temporary self-signed TLS and synthetic
+  users/orders. It did not use or import the private official catalogue.
