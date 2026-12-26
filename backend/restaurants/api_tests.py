@@ -98,6 +98,49 @@ def test_discovery_uses_profile_city_diet_budget_and_delivery_coordinates():
 
 
 @pytest.mark.django_db
+def test_explicit_max_price_and_saved_budget_are_combined_per_dish():
+    user = User.objects.create_user(
+        username="budget-filter-user",
+        email="budget-filter-user@example.com",
+        password="StrongPassword!42",
+        city="Bengaluru",
+        budget=Decimal("100.00"),
+    )
+    restaurant = make_restaurant(name="Budget Filter Kitchen")
+    under_explicit_limit = make_dish(
+        restaurant, name="Eighty Bowl", price=Decimal("80.00")
+    )
+    at_saved_limit = make_dish(
+        restaurant, name="Hundred Bowl", price=Decimal("100.00")
+    )
+    above_saved_limit = make_dish(
+        restaurant, name="Hundred One Bowl", price=Decimal("100.01")
+    )
+    client = APIClient()
+    client.force_authenticate(user=user)
+
+    default_menu = client.get(f"/api/restaurants/{restaurant.pk}/menu/")
+    explicit_menu = client.get(
+        f"/api/restaurants/{restaurant.pk}/menu/?max_price=90.00"
+    )
+    explicit_search = client.get("/api/restaurants/?max_price=90.00")
+
+    assert {row["id"] for row in default_menu.data} == {
+        under_explicit_limit.pk,
+        at_saved_limit.pk,
+    }
+    assert {row["id"] for row in explicit_menu.data} == {
+        under_explicit_limit.pk,
+    }
+    assert [row["id"] for row in explicit_search.data] == [restaurant.pk]
+    assert explicit_search.data[0]["min_available_price"] == "80.00"
+    user.refresh_from_db()
+    assert user.budget == Decimal("100.00")
+    assert above_saved_limit.pk not in {row["id"] for row in default_menu.data}
+    assert above_saved_limit.pk not in {row["id"] for row in explicit_menu.data}
+
+
+@pytest.mark.django_db
 def test_restaurant_city_and_cuisine_filters_are_case_insensitive() -> None:
     matching = make_restaurant()
     make_dish(matching)

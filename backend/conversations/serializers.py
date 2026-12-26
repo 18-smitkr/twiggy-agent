@@ -6,6 +6,20 @@ from conversations.models import Conversation, Message
 from sensitive_data import validate_no_sensitive_credential
 
 
+_SAFE_TOOL_TRACE_LABELS = {
+    "credential_exchange": "Checking secure commerce access",
+    "tool_discovery": "Preparing available commerce tools",
+    "search_restaurants": "Searching restaurants",
+    "get_menu": "Checking menu availability and dietary restrictions",
+    "view_cart": "Checking your cart",
+    "add_to_cart": "Updating your cart",
+    "preview_order": "Preparing order preview",
+    "place_order": "Placing confirmed order",
+    "track_order": "Checking order status",
+    "cancel_order": "Checking cancellation",
+}
+
+
 def validate_no_sensitive_tokens(value: str) -> str:
     """Reject token-like credentials anywhere in persisted conversation text."""
     try:
@@ -100,6 +114,10 @@ class MessageCreateSerializer(StrictInputSerializer):
         return validate_no_sensitive_tokens(value)
 
 
+class MessageStreamCreateSerializer(MessageCreateSerializer):
+    request_id = serializers.UUIDField()
+
+
 class ConversationSerializer(serializers.ModelSerializer):
     class Meta:
         model = Conversation
@@ -108,7 +126,25 @@ class ConversationSerializer(serializers.ModelSerializer):
 
 
 class MessageSerializer(serializers.ModelSerializer):
+    tool_trace = serializers.SerializerMethodField()
+
     class Meta:
         model = Message
-        fields = ("id", "role", "content", "created_at")
+        fields = ("id", "role", "content", "created_at", "tool_trace")
         read_only_fields = fields
+
+    def get_tool_trace(self, instance: Message) -> list[dict[str, str]]:
+        trace = instance.metadata.get("tool_trace") if isinstance(instance.metadata, dict) else None
+        if not isinstance(trace, list):
+            return []
+        return [
+            {
+                "action": item["action"],
+                "label": _SAFE_TOOL_TRACE_LABELS[item["action"]],
+                "status": item["status"],
+            }
+            for item in trace
+            if isinstance(item, dict)
+            and item.get("action") in _SAFE_TOOL_TRACE_LABELS
+            and item.get("status") in {"started", "completed", "failed"}
+        ]

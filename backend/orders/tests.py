@@ -12,6 +12,7 @@ from django.utils import timezone
 from rest_framework.test import APIClient
 
 from cart.models import Cart, CartItem
+from conversations.models import Conversation, PendingAction
 from menu.models import Dish
 from orders.models import Order, OrderConfirmation, OrderItem
 from orders.services import (
@@ -24,6 +25,11 @@ from orders.services import (
     serialize_order_preview,
 )
 from orders.serializers import OrderSerializer
+from orders.status_stream import (
+    changed_order_statuses,
+    owned_order_status_snapshot,
+    stream_order_status_events,
+)
 from restaurants.models import Restaurant
 
 
@@ -572,6 +578,146 @@ def test_status_simulator_advances_every_lifecycle_transition() -> None:
 @pytest.mark.django_db
 def test_status_simulator_management_command_supports_one_pass() -> None:
     call_command("simulate_order_status", once=True)
+
+
+@pytest.mark.django_db
+def test_status_simulator_worker_command_advances_synthetic_order() -> None:
+    dish, _, _, user = make_dish()
+    order = Order.objects.create(
+        user=user,
+        restaurant=dish.restaurant,
+        subtotal=Decimal("10.00"),
+        delivery_fee=Decimal("0.00"),
+        total=Decimal("10.00"),
+        status_updated_at=timezone.now() - timedelta(days=1),
+    )
+
+    call_command("simulate_order_status", once=True)
+
+    order.refresh_from_db()
+    assert order.status == Order.Status.ACCEPTED
+
+
+@pytest.mark.django_db
+def test_order_status_stream_requires_auth_and_rejects_delegated_mcp_credential() -> None:
+    user = make_user("status-stream-auth")
+    anonymous = APIClient().get("/api/orders/events/")
+    assert anonymous.status_code == 401
+
+    response = auth_client(user).get("/api/orders/events/")
+    assert response.status_code == 200
+    assert response["Content-Type"].startswith("text/event-stream")
+    assert response["Cache-Control"] == "private, no-cache, no-store, must-revalidate"
+    assert response["X-Accel-Buffering"] == "no"
+    assert hasattr(response.streaming_content, "__aiter__")
+    browser_event_stream = auth_client(user).get(
+        "/api/orders/events/", HTTP_ACCEPT="text/event-stream"
+    )
+    assert browser_event_stream.status_code == 200
+    assert browser_event_stream["Content-Type"].startswith("text/event-stream")
+
+    delegated = APIClient()
+    delegated.force_authenticate(
+        user=user,
+        token={
+            "credential_purpose": "mcp",
+            "credential_scopes": ["mcp:orders:read"],
+        },
+    )
+    assert delegated.get("/api/orders/events/").status_code == 403
+
+
+@pytest.mark.django_db
+def test_order_status_stream_snapshots_only_owned_orders_and_detects_changes() -> None:
+    dish, _, _, user = make_dish(name="Status Bowl")
+    own_order = Order.objects.create(
+        user=user,
+        restaurant=dish.restaurant,
+        subtotal=Decimal("10.00"),
+        delivery_fee=Decimal("0.00"),
+        total=Decimal("10.00"),
+    )
+    other_user = make_user("status-stream-other")
+    other_order = Order.objects.create(
+        user=other_user,
+        restaurant=dish.restaurant,
+        subtotal=Decimal("11.00"),
+        delivery_fee=Decimal("0.00"),
+        total=Decimal("11.00"),
+    )
+
+    initial = owned_order_status_snapshot(user.pk)
+    assert [row["order_id"] for row in initial] == [own_order.pk]
+    assert initial[0]["status"] == Order.Status.PLACED
+    assert initial[0]["conversation_id"] is None
+    assert changed_order_statuses(initial, {}, snapshot=True)[0]["snapshot"] is True
+
+    previous = {
+        row["order_id"]: (row["status"], row["status_updated_at"])
+        for row in initial
+    }
+    assert changed_order_statuses(initial, previous) == []
+
+    Order.objects.filter(pk=own_order.pk).update(
+        status=Order.Status.PREPARING,
+        status_updated_at=timezone.now(),
+    )
+    changed = owned_order_status_snapshot(user.pk)
+    events = changed_order_statuses(changed, previous)
+    assert len(events) == 1
+    assert events[0]["order_id"] == own_order.pk
+    assert events[0]["status"] == Order.Status.PREPARING
+    assert other_order.pk not in {row["order_id"] for row in changed}
+
+
+@pytest.mark.django_db
+def test_order_status_snapshot_links_owned_order_to_its_placement_conversation() -> None:
+    dish, _, _, user = make_dish(name="Conversation Status Bowl")
+    order = Order.objects.create(
+        user=user,
+        restaurant=dish.restaurant,
+        subtotal=Decimal("10.00"),
+        delivery_fee=Decimal("0.00"),
+        total=Decimal("10.00"),
+    )
+    conversation = Conversation.objects.create(user=user, title="Order chat")
+    PendingAction.objects.create(
+        user=user,
+        conversation=conversation,
+        action_type=PendingAction.ActionType.ORDER_PLACEMENT,
+        status=PendingAction.Status.COMPLETED,
+        cart_fingerprint="a" * 64,
+        subtotal_snapshot=Decimal("10.00"),
+        delivery_fee_snapshot=Decimal("0.00"),
+        total_snapshot=Decimal("10.00"),
+        expires_at=timezone.now() + timedelta(minutes=5),
+        completed_at=timezone.now(),
+        result_order=order,
+    )
+
+    snapshot = owned_order_status_snapshot(user.pk)
+    assert snapshot[0]["conversation_id"] == conversation.pk
+
+
+@pytest.mark.asyncio
+async def test_order_status_stream_emits_snapshot_then_only_changed_status() -> None:
+    snapshots = [
+        [{"order_id": 4, "status": "PLACED", "status_updated_at": "v1", "conversation_id": 2}],
+        [{"order_id": 4, "status": "ACCEPTED", "status_updated_at": "v2", "conversation_id": 2}],
+    ]
+
+    def read_snapshot(_user_id):
+        return snapshots.pop(0)
+
+    stream = stream_order_status_events(17, read_snapshot=read_snapshot, poll_seconds=0)
+    first = await anext(stream)
+    second = await anext(stream)
+    await stream.aclose()
+
+    assert b'"snapshot":true' in first
+    assert b'"status":"PLACED"' in first
+    assert b'"snapshot":false' in second
+    assert b'"status":"ACCEPTED"' in second
 
 
 @pytest.mark.django_db

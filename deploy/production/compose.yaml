@@ -1,0 +1,178 @@
+services:
+  django:
+    build:
+      context: ../..
+      dockerfile: deploy/production/Dockerfile
+      target: app
+    image: twiggy-production-app:local
+    restart: unless-stopped
+    command:
+      - sh
+      - -c
+      - >-
+        python manage.py collectstatic --noinput &&
+        exec uvicorn config.asgi:application --host 0.0.0.0 --port 8000 --no-proxy-headers
+    environment:
+      DJANGO_ENV: production
+      DJANGO_DEBUG: "false"
+      DJANGO_SECRET_KEY: "${DJANGO_SECRET_KEY:?Set a persistent production Django secret}"
+      DJANGO_ALLOWED_HOSTS: "${DJANGO_ALLOWED_HOSTS:?Set public and internal Django hosts}"
+      DJANGO_CSRF_TRUSTED_ORIGINS: "${DJANGO_CSRF_TRUSTED_ORIGINS:?Set HTTPS browser origins}"
+      DJANGO_TRUST_PROXY_SSL_HEADER: "true"
+      DJANGO_TRUSTED_PROXY_CIDRS: 172.30.0.10/32
+      DJANGO_SECURE_SSL_REDIRECT: "false"
+      DB_ENGINE: postgresql
+      DB_NAME: "${DB_NAME:?Set the PostgreSQL database name}"
+      DB_USER: "${DB_USER:?Set the PostgreSQL application user}"
+      DB_PASSWORD: "${DB_PASSWORD:?Set the PostgreSQL application password}"
+      DB_HOST: "${DB_HOST:?Set the persistent PostgreSQL host}"
+      DB_PORT: "${DB_PORT:?Set the PostgreSQL port}"
+      DB_SSLMODE: "${DB_SSLMODE:-require}"
+      MCP_SERVER_URL: http://mcp:8001/mcp
+      LOCAL_EVALUATION_APP_CREDENTIALS_ENABLED: "false"
+    volumes:
+      - django-static:/app/backend/staticfiles
+    networks:
+      - application
+    healthcheck:
+      test:
+        - CMD
+        - python
+        - -c
+        - "import urllib.request; urllib.request.urlopen('http://127.0.0.1:8000/health/ready/', timeout=3)"
+      interval: 20s
+      timeout: 5s
+      retries: 5
+      start_period: 30s
+
+  mcp:
+    build:
+      context: ../..
+      dockerfile: deploy/production/Dockerfile
+      target: app
+    image: twiggy-production-app:local
+    restart: unless-stopped
+    working_dir: /app/mcp-server
+    command:
+      - uvicorn
+      - server:app
+      - --host
+      - 0.0.0.0
+      - --port
+      - "8001"
+      - --no-proxy-headers
+    environment:
+      DJANGO_API_BASE_URL: http://django:8000
+      MCP_PUBLIC_URL: "${MCP_PUBLIC_URL:?Set the public HTTPS /mcp URL}"
+      MCP_INTERNAL_HOST: "${MCP_INTERNAL_HOST:-mcp:8001}"
+      MCP_HTTP_TIMEOUT_SECONDS: "${MCP_HTTP_TIMEOUT_SECONDS:-10}"
+    depends_on:
+      django:
+        condition: service_healthy
+    networks:
+      - application
+    healthcheck:
+      test:
+        - CMD
+        - python
+        - -c
+        - "import urllib.request; urllib.request.urlopen('http://127.0.0.1:8001/health/ready/', timeout=3)"
+      interval: 20s
+      timeout: 5s
+      retries: 5
+      start_period: 20s
+
+  order-simulator:
+    build:
+      context: ../..
+      dockerfile: deploy/production/Dockerfile
+      target: app
+    image: twiggy-production-app:local
+    restart: unless-stopped
+    command:
+      - python
+      - manage.py
+      - simulate_order_status
+      - --interval
+      - "${ORDER_SIMULATOR_INTERVAL_SECONDS:-30}"
+    environment:
+      DJANGO_ENV: production
+      DJANGO_DEBUG: "false"
+      DJANGO_SECRET_KEY: "${DJANGO_SECRET_KEY:?Set a persistent production Django secret}"
+      DJANGO_ALLOWED_HOSTS: "${DJANGO_ALLOWED_HOSTS:?Set public and internal Django hosts}"
+      DJANGO_CSRF_TRUSTED_ORIGINS: "${DJANGO_CSRF_TRUSTED_ORIGINS:?Set HTTPS browser origins}"
+      DB_ENGINE: postgresql
+      DB_NAME: "${DB_NAME:?Set the PostgreSQL database name}"
+      DB_USER: "${DB_USER:?Set the PostgreSQL application user}"
+      DB_PASSWORD: "${DB_PASSWORD:?Set the PostgreSQL application password}"
+      DB_HOST: "${DB_HOST:?Set the persistent PostgreSQL host}"
+      DB_PORT: "${DB_PORT:?Set the PostgreSQL port}"
+      DB_SSLMODE: "${DB_SSLMODE:-require}"
+      LOCAL_EVALUATION_APP_CREDENTIALS_ENABLED: "false"
+      ORDER_SIMULATOR_INTERVAL_SECONDS: "${ORDER_SIMULATOR_INTERVAL_SECONDS:-30}"
+    depends_on:
+      django:
+        condition: service_healthy
+    networks:
+      - application
+    healthcheck:
+      test:
+        - CMD
+        - python
+        - -c
+        - "import pathlib,sys; sys.exit(0 if b'simulate_order_status' in pathlib.Path('/proc/1/cmdline').read_bytes() else 1)"
+      interval: 30s
+      timeout: 5s
+      retries: 3
+      start_period: 10s
+
+  web:
+    build:
+      context: ../..
+      dockerfile: deploy/production/Dockerfile
+      target: web
+    image: twiggy-production-web:local
+    restart: unless-stopped
+    environment:
+      PUBLIC_HOST: "${PUBLIC_HOST:?Set the exact public DNS host}"
+      NGINX_ENVSUBST_FILTER: ^PUBLIC_HOST$
+    depends_on:
+      django:
+        condition: service_healthy
+      mcp:
+        condition: service_healthy
+    ports:
+      - "80:80"
+      - "443:443"
+    volumes:
+      - django-static:/var/www/static:ro
+      - type: bind
+        source: "${TLS_CERTIFICATE_FILE:?Set the read-only TLS certificate path}"
+        target: /etc/nginx/tls/tls.crt
+        read_only: true
+      - type: bind
+        source: "${TLS_PRIVATE_KEY_FILE:?Set the read-only TLS private key path}"
+        target: /etc/nginx/tls/tls.key
+        read_only: true
+    networks:
+      application:
+        ipv4_address: 172.30.0.10
+      edge: {}
+    healthcheck:
+      test:
+        - CMD-SHELL
+        - 'wget -q --no-check-certificate --header="Host: ${PUBLIC_HOST:?Set the exact public DNS host}" -O /dev/null https://127.0.0.1/health/ready/'
+      interval: 30s
+      timeout: 5s
+      retries: 3
+      start_period: 20s
+
+networks:
+  application:
+    ipam:
+      config:
+        - subnet: 172.30.0.0/24
+  edge: {}
+
+volumes:
+  django-static: {}

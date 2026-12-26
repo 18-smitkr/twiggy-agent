@@ -1,9 +1,11 @@
 from datetime import timedelta
 from decimal import Decimal
+import json
 import importlib.util
 from pathlib import Path
 import sys
-from unittest.mock import AsyncMock, patch
+from uuid import uuid4
+from unittest.mock import AsyncMock, Mock, patch
 
 import pytest
 from asgiref.sync import sync_to_async
@@ -26,7 +28,7 @@ from conversations.services import (
     record_high_value_approval,
     revoke_execution_grant,
 )
-from genie.agent import AgentOutcome, GenieAgentError
+from genie.agent import AgentOutcome, AgentProgressEvent, GenieAgentError
 from menu.models import Dish
 from orders.models import Order, OrderConfirmation
 from restaurants.models import Restaurant
@@ -50,6 +52,13 @@ def authenticated_client(user):
     token = str(access)
     client.credentials(HTTP_AUTHORIZATION=f"Bearer {token}")
     return client, token
+
+
+def read_stream(response):
+    return b"".join(
+        chunk if isinstance(chunk, bytes) else chunk.encode("utf-8")
+        for chunk in response.streaming_content
+    ).decode("utf-8")
 
 
 def mcp_authenticated_client(user, *, expired=False):
@@ -105,6 +114,11 @@ def test_mcp_credentials_are_rejected_by_conversation_approval_and_confirmation_
             {},
         ),
         ("post", f"/api/conversations/{conversation.pk}/messages/", {"content": "cancel it"}),
+        (
+            "post",
+            f"/api/conversations/{conversation.pk}/messages/stream/",
+            {"content": "Find lunch", "request_id": str(uuid4())},
+        ),
     ]
     for method, path, body in paths:
         assert getattr(client, method)(path, body, format="json").status_code == 403
@@ -248,6 +262,8 @@ def test_message_creation_saves_user_and_assistant_and_forwards_validated_jwt():
         profile_city=None,
         delivery_coordinates_available=False,
         active_orders=[],
+        preference_memory=None,
+        on_progress=agent.await_args.kwargs["on_progress"],
     )
     assert token not in repr(response.data)
 
@@ -519,6 +535,395 @@ def test_message_passes_saved_city_and_coordinate_availability_to_agent(coordina
     assert agent.await_args.kwargs["active_orders"] == []
     assert "delivery_latitude" not in agent.await_args.kwargs
     assert "delivery_longitude" not in agent.await_args.kwargs
+
+
+@pytest.mark.django_db
+def test_message_passes_only_current_users_delivered_order_preferences_to_agent():
+    from menu.models import Dish
+    from orders.models import OrderItem
+
+    user = make_user("preference-context-owner")
+    other_user = make_user("preference-context-other")
+    restaurant = Restaurant.objects.create(
+        name="Preference Kitchen", city="Bengaluru", cuisine="South Indian", is_open=True
+    )
+    dish = Dish.objects.create(
+        restaurant=restaurant,
+        name="Lemon Rice",
+        cuisine="South Indian",
+        is_veg=True,
+        contains_egg=False,
+        is_jain_friendly=True,
+        allergens=[],
+        allergens_known=True,
+        price=Decimal("50.00"),
+        prep_time_minutes=10,
+        is_available=True,
+    )
+    delivered = Order.objects.create(
+        user=user,
+        restaurant=restaurant,
+        status=Order.Status.DELIVERED,
+        subtotal=Decimal("50.00"),
+        delivery_fee=Decimal("0.00"),
+        total=Decimal("50.00"),
+    )
+    OrderItem.objects.create(
+        order=delivered,
+        dish=dish,
+        dish_name_snapshot="Lemon Rice",
+        unit_price_snapshot=Decimal("50.00"),
+        quantity=1,
+        line_total=Decimal("50.00"),
+    )
+    cancelled = make_api_order(user, Order.Status.CANCELLED)
+    OrderItem.objects.create(
+        order=cancelled,
+        dish=dish,
+        dish_name_snapshot="Cancelled Dish",
+        unit_price_snapshot=Decimal("50.00"),
+        quantity=1,
+        line_total=Decimal("50.00"),
+    )
+    other_order = make_api_order(other_user, Order.Status.DELIVERED)
+    OrderItem.objects.create(
+        order=other_order,
+        dish=dish,
+        dish_name_snapshot="Private Dish",
+        unit_price_snapshot=Decimal("50.00"),
+        quantity=1,
+        line_total=Decimal("50.00"),
+    )
+    conversation = Conversation.objects.create(user=user, title="Preference context")
+    client, _token = authenticated_client(user)
+
+    with patch(
+        "conversations.views.run_agent",
+        new=AsyncMock(
+            return_value=AgentOutcome(response="A current suggestion.", blocked_action=None)
+        ),
+    ) as agent:
+        response = client.post(
+            f"/api/conversations/{conversation.pk}/messages/",
+            {"content": "Find a quick lunch"},
+            format="json",
+        )
+
+    assert response.status_code == 201
+    assert agent.await_args.kwargs["preference_memory"] == {
+        "frequently_ordered_dishes": [
+            {"name": "Lemon Rice", "delivered_order_count": 1}
+        ],
+        "frequently_ordered_cuisines": [
+            {"name": "South Indian", "delivered_order_count": 1}
+        ],
+    }
+
+
+@pytest.mark.django_db(transaction=True)
+def test_streaming_message_reports_real_progress_and_persists_safe_trace():
+    user = make_user("stream-owner")
+    conversation = Conversation.objects.create(user=user, title="Streaming chat")
+    client, _token = authenticated_client(user)
+    request_id = uuid4()
+
+    async def fake_agent(_content, *, on_progress, **_kwargs):
+        on_progress(AgentProgressEvent("search_restaurants", "Searching restaurants", "started"))
+        on_progress(AgentProgressEvent("search_restaurants", "Searching restaurants", "completed"))
+        return AgentOutcome(response="A grounded restaurant suggestion.", blocked_action=None)
+
+    with patch(
+        "conversations.views.run_agent", new=AsyncMock(side_effect=fake_agent)
+    ) as agent:
+        response = client.post(
+            f"/api/conversations/{conversation.pk}/messages/stream/",
+            {"content": "Find lunch", "request_id": str(request_id)},
+            format="json",
+        )
+        stream = read_stream(response)
+
+    assert response.status_code == 200
+    assert response["Content-Type"].startswith("text/event-stream")
+    assert response["X-Accel-Buffering"] == "no"
+    events = [
+        (line.split(": ", 1)[0], line.split(": ", 1)[1])
+        for line in stream.splitlines()
+        if line.startswith(("event: ", "data: "))
+    ]
+    event_names = [value for kind, value in events if kind == "event"]
+    event_data = [json.loads(value) for kind, value in events if kind == "data"]
+    assert event_names == ["progress", "progress", "complete"]
+    assert event_data[0] == {
+        "sequence": 1,
+        "action": "search_restaurants",
+        "label": "Searching restaurants",
+        "status": "started",
+    }
+    assert event_data[1]["status"] == "completed"
+    assert event_data[2]["assistant_message"]["content"] == "A grounded restaurant suggestion."
+    assert agent.await_count == 1
+    history = client.get(f"/api/conversations/{conversation.pk}/messages/")
+    assert history.status_code == 200
+    assert history.data[-1]["tool_trace"] == [
+        {"action": "search_restaurants", "label": "Searching restaurants", "status": "started"},
+        {"action": "search_restaurants", "label": "Searching restaurants", "status": "completed"},
+    ]
+    assert "Find lunch" in [message["content"] for message in history.data]
+    assert "credential" not in stream.lower()
+
+
+@pytest.mark.django_db(transaction=True)
+def test_duplicate_stream_request_reuses_persisted_messages_without_rerunning_agent():
+    user = make_user("stream-idempotent")
+    conversation = Conversation.objects.create(user=user, title="Streaming chat")
+    client, _token = authenticated_client(user)
+    request_id = str(uuid4())
+    with patch(
+        "conversations.views.run_agent",
+        new=AsyncMock(return_value=AgentOutcome(response="One response only.", blocked_action=None)),
+    ) as agent:
+        first = client.post(
+            f"/api/conversations/{conversation.pk}/messages/stream/",
+            {"content": "Hello Genie", "request_id": request_id},
+            format="json",
+        )
+        first_stream = read_stream(first)
+        second = client.post(
+            f"/api/conversations/{conversation.pk}/messages/stream/",
+            {"content": "Hello Genie", "request_id": request_id},
+            format="json",
+        )
+        second_stream = read_stream(second)
+
+    assert first_stream.count("event: complete") == 1
+    assert second_stream.count("event: complete") == 1
+    assert agent.await_count == 1
+    assert conversation.messages.filter(role=Message.Role.USER).count() == 1
+    assert conversation.messages.filter(role=Message.Role.ASSISTANT).count() == 1
+
+
+@pytest.mark.django_db
+def test_pending_duplicate_stream_request_fails_closed_without_agent_call():
+    user = make_user("stream-pending")
+    conversation = Conversation.objects.create(user=user, title="Streaming chat")
+    request_id = str(uuid4())
+    Message.objects.create(
+        conversation=conversation,
+        role=Message.Role.USER,
+        content="Already submitted",
+        metadata={"stream_request_id": request_id, "stream_state": "processing"},
+    )
+    client, _token = authenticated_client(user)
+    with patch("conversations.views.run_agent", new=AsyncMock()) as agent:
+        response = client.post(
+            f"/api/conversations/{conversation.pk}/messages/stream/",
+            {"content": "Already submitted", "request_id": request_id},
+            format="json",
+        )
+
+    assert response.status_code == 409
+    assert agent.await_count == 0
+    assert conversation.messages.count() == 1
+
+
+@pytest.mark.django_db(transaction=True)
+def test_streaming_order_preview_reports_real_service_progress_and_keeps_confirmation_payload():
+    user = make_user("stream-preview")
+    conversation = Conversation.objects.create(user=user, title="Streaming preview")
+    add_cart_item(user, price=Decimal("45.00"))
+    client, _token = authenticated_client(user)
+    with patch(
+        "conversations.views.run_agent",
+        new=AsyncMock(return_value=AgentOutcome(response=None, blocked_action="preview_order")),
+    ):
+        response = client.post(
+            f"/api/conversations/{conversation.pk}/messages/stream/",
+            {"content": "Review my order", "request_id": str(uuid4())},
+            format="json",
+        )
+        stream = read_stream(response)
+
+    assert "Preparing order preview" in stream
+    assert '"status":"started"' in stream
+    assert '"status":"completed"' in stream
+    assert "event: complete" in stream
+    assert "pending_action_id" in stream
+    assert "order_preview" in stream
+
+
+@pytest.mark.django_db(transaction=True)
+def test_streaming_provider_failure_returns_sanitized_error_and_keeps_user_message():
+    user = make_user("stream-failure")
+    conversation = Conversation.objects.create(user=user, title="Streaming chat")
+    client, _token = authenticated_client(user)
+    with patch(
+        "conversations.views.run_agent",
+        new=AsyncMock(side_effect=GenieAgentError("Never expose provider details", stage="provider_request")),
+    ):
+        response = client.post(
+            f"/api/conversations/{conversation.pk}/messages/stream/",
+            {"content": "Find a meal", "request_id": str(uuid4())},
+            format="json",
+        )
+        stream = read_stream(response)
+
+    assert "event: error" in stream
+    assert "assistant could not complete" in stream
+    assert "Never expose provider details" not in stream
+    assert "event: complete" not in stream
+    assert conversation.messages.filter(role=Message.Role.USER, content="Find a meal").exists()
+
+
+@pytest.mark.django_db(transaction=True)
+@override_settings(MODEL_PROVIDER="gemini")
+def test_streaming_with_deterministic_provider_calls_real_local_mcp_asgi(monkeypatch):
+    import httpx
+    import httpx2
+    from types import SimpleNamespace
+
+    mcp_root = Path(__file__).resolve().parents[2] / "mcp-server"
+    monkeypatch.syspath_prepend(str(mcp_root))
+    spec = importlib.util.spec_from_file_location(
+        "twiggy_mcp_stream_e2e", mcp_root / "server.py"
+    )
+    module = importlib.util.module_from_spec(spec)
+    assert spec.loader is not None
+    spec.loader.exec_module(module)
+
+    from config.asgi import application as django_application
+    from genie.mcp_client import MCPClient
+
+    user = make_user("stream-local-mcp")
+    conversation = Conversation.objects.create(user=user, title="Local MCP stream")
+    restaurant = Restaurant.objects.create(
+        name="Synthetic Streaming Kitchen",
+        city="Bengaluru",
+        cuisine="South Indian",
+        is_open=True,
+    )
+    Dish.objects.create(
+        restaurant=restaurant,
+        name="Synthetic Pongal",
+        cuisine="South Indian",
+        is_veg=True,
+        contains_egg=False,
+        is_jain_friendly=True,
+        allergens=[],
+        allergens_known=True,
+        price=Decimal("40.00"),
+        prep_time_minutes=10,
+        is_available=True,
+    )
+    application_client, application_token = authenticated_client(user)
+    app_claims = AccessToken(application_token)
+    delegated = AccessToken.for_user(user)
+    delegated["credential_purpose"] = "mcp"
+    delegated[MCP_SCOPES_CLAIM] = sorted(MCP_DELEGATED_SCOPES)
+    delegated["exp"] = app_claims["exp"] - 30
+    delegated_token = str(delegated)
+
+    verifier_http_client = httpx.AsyncClient(
+        transport=httpx.ASGITransport(app=django_application),
+        base_url="http://127.0.0.1:8000",
+    )
+    commerce_http_client = httpx.AsyncClient(
+        transport=httpx.ASGITransport(app=django_application),
+        base_url="http://127.0.0.1:8000",
+    )
+    mcp_app = module.create_app(
+        django_api_base_url="http://127.0.0.1:8000",
+        verifier_client=verifier_http_client,
+        commerce_client=commerce_http_client,
+    )
+    monkeypatch.setattr(verifier_http_client, "aclose", AsyncMock())
+    monkeypatch.setattr(commerce_http_client, "aclose", AsyncMock())
+    original_async_client = httpx2.AsyncClient
+
+    def mcp_asgi_client(*args, **kwargs):
+        kwargs["transport"] = httpx2.ASGITransport(app=mcp_app)
+        kwargs["base_url"] = "http://127.0.0.1:8001"
+        return original_async_client(*args, **kwargs)
+
+    monkeypatch.setattr(httpx2, "AsyncClient", mcp_asgi_client)
+    monkeypatch.setenv("MCP_SERVER_URL", "http://127.0.0.1:8001/mcp")
+    monkeypatch.setattr(MCPClient, "get_delegated_token", AsyncMock(return_value=delegated_token))
+
+    original_discover = MCPClient.discover_tools
+    original_call = MCPClient.call_tool
+    mcp_errors = []
+    active_lifespans = []
+
+    async def ensure_mcp_lifespan():
+        if not active_lifespans:
+            context = mcp_app.router.lifespan_context(mcp_app)
+            await context.__aenter__()
+            active_lifespans.append(context)
+
+    async def discover_with_lifespan(self, **kwargs):
+        await ensure_mcp_lifespan()
+        return await original_discover(self, **kwargs)
+
+    async def call_with_lifespan(self, **kwargs):
+        try:
+            await ensure_mcp_lifespan()
+            return await original_call(self, **kwargs)
+        except Exception as exc:
+            mcp_errors.append((type(exc).__name__, str(exc)))
+            raise
+        finally:
+            if active_lifespans:
+                context = active_lifespans.pop()
+                await context.__aexit__(None, None, None)
+
+    monkeypatch.setattr(MCPClient, "discover_tools", discover_with_lifespan)
+    monkeypatch.setattr(MCPClient, "call_tool", call_with_lifespan)
+    search_call = SimpleNamespace(
+        type="function_call",
+        name="search_restaurants",
+        arguments={"city": "Bengaluru"},
+        id="synthetic-search-call",
+    )
+    provider_calls = []
+
+    def deterministic_provider(**kwargs):
+        provider_calls.append(kwargs)
+        if len(provider_calls) == 1:
+            return SimpleNamespace(id="synthetic-turn-1", steps=[search_call], output_text=None)
+        tool_text = kwargs["input"][0]["result"][0]["text"]
+        answer = (
+            "Synthetic Streaming Kitchen appears in the search results."
+            if "Synthetic Streaming Kitchen" in tool_text
+            else "No matching synthetic restaurant appeared in the search results."
+        )
+        return SimpleNamespace(
+            id="synthetic-turn-2",
+            steps=[],
+            output_text=answer,
+        )
+
+    provider = SimpleNamespace(interactions=SimpleNamespace(create=Mock(side_effect=deterministic_provider)))
+    monkeypatch.setattr("genie.agent.get_client", lambda: provider)
+    monkeypatch.setattr(
+        "genie.agent.to_gemini_declarations",
+        AsyncMock(return_value=[{
+            "name": "search_restaurants",
+            "description": "Search restaurants",
+            "parameters": {"type": "object", "properties": {"city": {"type": "string"}}},
+        }]),
+    )
+
+    response = application_client.post(
+        f"/api/conversations/{conversation.pk}/messages/stream/",
+        {"content": "Find restaurants in Bengaluru", "request_id": str(uuid4())},
+        format="json",
+    )
+    stream = read_stream(response)
+    assert response.status_code == 200
+    assert stream.count('"action":"search_restaurants"') == 4, (stream, mcp_errors)
+    assert "Synthetic Streaming Kitchen" in stream
+    assert '"available_dish_count"' not in stream
+    assert "event: complete" in stream
+    assert provider.interactions.create.call_count == 2
 
 
 @pytest.mark.django_db

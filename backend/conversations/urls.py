@@ -4,6 +4,7 @@ from conversations.views import (
     ConversationDetailView,
     ConversationListCreateView,
     ConversationMessagesView,
+    ConversationMessageStreamView,
     OrderCancellationConfirmationView,
     OrderCancellationPreviewView,
     ConversationOrderPreviewView,
@@ -48,6 +49,11 @@ urlpatterns = [
         "conversations/<int:conversation_id>/messages/",
         ConversationMessagesView.as_view(),
         name="conversation-messages",
+    ),
+    path(
+        "conversations/<int:conversation_id>/messages/stream/",
+        ConversationMessageStreamView.as_view(),
+        name="conversation-message-stream",
     ),
     path(
         "conversations/<int:conversation_id>/order-previews/",

@@ -1,13 +1,16 @@
 ﻿import os
-import secrets
 from datetime import timedelta
 from decimal import Decimal
 from pathlib import Path
 
 from dotenv import load_dotenv
+from config.runtime_settings import build_runtime_settings
 
 BASE_DIR = Path(__file__).resolve().parent.parent
 load_dotenv(BASE_DIR / ".env")
+RUNTIME = build_runtime_settings(os.environ, base_dir=BASE_DIR)
+DJANGO_ENV = RUNTIME["environment"]
+IS_PRODUCTION = RUNTIME["is_production"]
 
 LOGGING = {
     "version": 1,
@@ -32,9 +35,23 @@ LOGGING = {
     },
 }
 
-SECRET_KEY = os.environ.get("DJANGO_SECRET_KEY") or secrets.token_urlsafe(50)
-DEBUG = os.environ.get("DJANGO_DEBUG", "").lower() in {"1", "true", "yes"}
-ALLOWED_HOSTS = ["localhost", "127.0.0.1", "[::1]"]
+SECRET_KEY = RUNTIME["secret_key"]
+DEBUG = RUNTIME["debug"]
+ALLOWED_HOSTS = RUNTIME["allowed_hosts"]
+CSRF_TRUSTED_ORIGINS = RUNTIME["csrf_trusted_origins"]
+TRUSTED_PROXY_NETWORKS = RUNTIME["trusted_proxy_networks"]
+SECURE_PROXY_SSL_HEADER = (
+    ("HTTP_X_FORWARDED_PROTO", "https") if RUNTIME["trust_proxy_ssl_header"] else None
+)
+SECURE_SSL_REDIRECT = RUNTIME["secure_ssl_redirect"]
+SECURE_HSTS_SECONDS = RUNTIME["secure_hsts_seconds"]
+SECURE_HSTS_INCLUDE_SUBDOMAINS = IS_PRODUCTION
+SECURE_HSTS_PRELOAD = False
+SESSION_COOKIE_SECURE = IS_PRODUCTION
+CSRF_COOKIE_SECURE = IS_PRODUCTION
+SECURE_CONTENT_TYPE_NOSNIFF = True
+SECURE_REFERRER_POLICY = "strict-origin-when-cross-origin"
+SECURE_REDIRECT_EXEMPT = [r"^health/(?:live|ready)/$"] if IS_PRODUCTION else []
 
 INSTALLED_APPS = [
     "django.contrib.admin",
@@ -54,7 +71,10 @@ INSTALLED_APPS = [
     "conversations.apps.ConversationsConfig",
 ]
 
-MIDDLEWARE = [
+MIDDLEWARE = []
+if RUNTIME["trust_proxy_ssl_header"]:
+    MIDDLEWARE.append("config.proxy.TrustedProxyForwardedProtoMiddleware")
+MIDDLEWARE += [
     "django.middleware.security.SecurityMiddleware",
     "django.contrib.sessions.middleware.SessionMiddleware",
     "django.middleware.common.CommonMiddleware",
@@ -84,33 +104,10 @@ TEMPLATES = [
 WSGI_APPLICATION = "config.wsgi.application"
 ASGI_APPLICATION = "config.asgi.application"
 
-LOCAL_EVALUATION_SQLITE_PATH = os.environ.get("LOCAL_EVALUATION_SQLITE_PATH", "").strip()
-
-if LOCAL_EVALUATION_SQLITE_PATH:
-    DATABASES = {
-        "default": {
-            "ENGINE": "django.db.backends.sqlite3",
-            "NAME": LOCAL_EVALUATION_SQLITE_PATH,
-        }
-    }
-elif os.environ.get("DB_NAME"):
-    DATABASES = {
-        "default": {
-            "ENGINE": "django.db.backends.postgresql",
-            "NAME": os.environ["DB_NAME"],
-            "USER": os.environ.get("DB_USER", ""),
-            "PASSWORD": os.environ.get("DB_PASSWORD", ""),
-            "HOST": os.environ.get("DB_HOST", "localhost"),
-            "PORT": os.environ.get("DB_PORT", "5432"),
-        }
-    }
-else:
-    DATABASES = {
-        "default": {
-            "ENGINE": "django.db.backends.sqlite3",
-            "NAME": BASE_DIR / "db.sqlite3",
-        }
-    }
+LOCAL_EVALUATION_SQLITE_PATH = (
+    os.environ.get("LOCAL_EVALUATION_SQLITE_PATH", "").strip() if not IS_PRODUCTION else ""
+)
+DATABASES = RUNTIME["database"]
 
 AUTH_USER_MODEL = "accounts.User"
 
@@ -133,7 +130,9 @@ LANGUAGE_CODE = "en-us"
 TIME_ZONE = "UTC"
 USE_I18N = True
 USE_TZ = True
-STATIC_URL = "static/"
+STATIC_URL = "/static/" if IS_PRODUCTION else "static/"
+if IS_PRODUCTION:
+    STATIC_ROOT = BASE_DIR / "staticfiles"
 DEFAULT_AUTO_FIELD = "django.db.models.BigAutoField"
 DELIVERY_SPEED_KMH = float(os.environ.get("DELIVERY_SPEED_KMH", "30"))
 ORDER_CONFIRMATION_TTL_SECONDS = int(os.environ.get("ORDER_CONFIRMATION_TTL_SECONDS", "600"))
@@ -178,9 +177,9 @@ MCP_ACCESS_TOKEN_LIFETIME_SECONDS = int(
 EXECUTION_GRANT_LIFETIME_SECONDS = int(
     os.environ.get("EXECUTION_GRANT_LIFETIME_SECONDS", "60")
 )
-LOCAL_EVALUATION_APP_CREDENTIALS_ENABLED = os.environ.get(
-    "LOCAL_EVALUATION_APP_CREDENTIALS_ENABLED", ""
-).lower() in {"1", "true", "yes"}
+LOCAL_EVALUATION_APP_CREDENTIALS_ENABLED = RUNTIME[
+    "local_evaluation_credentials_enabled"
+]
 LOCAL_EVALUATION_DATABASE_NAME = os.environ.get(
     "LOCAL_EVALUATION_DATABASE_NAME", ""
 )

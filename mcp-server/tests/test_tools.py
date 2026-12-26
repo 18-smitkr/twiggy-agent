@@ -85,10 +85,13 @@ async def test_exact_eight_tools_and_request_forwarding():
 
         search = await client.post("/mcp", headers=headers, json={
             "jsonrpc": "2.0", "id": 21, "method": "tools/call",
-            "params": {"name": "search_restaurants", "arguments": {"city": "Bengaluru"}},
+            "params": {"name": "search_restaurants", "arguments": {"city": "Bengaluru", "max_price": 90}},
         })
         assert search.status_code == 200, search.text
-        assert query_requests[-1] == ("/api/restaurants/", {"city": "Bengaluru"})
+        assert query_requests[-1] == (
+            "/api/restaurants/",
+            {"city": "Bengaluru", "max_price": "90"},
+        )
         assert not {"request", "ctx", "context"}.intersection(query_requests[-1][1])
         assert all("<function" not in value for value in query_requests[-1][1].values())
 

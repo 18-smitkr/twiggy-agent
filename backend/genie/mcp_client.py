@@ -243,6 +243,14 @@ def _validated_mcp_server_url(value: str) -> str:
         _port = parsed.port
     except (TypeError, ValueError) as exc:
         raise MCPConfigurationError("MCP server origin is invalid or insecure.") from None
+    loopback_http = hostname and hostname.lower() in {"localhost", "127.0.0.1", "::1"}
+    compose_service_http = (
+        settings.DJANGO_ENV == "production"
+        and hostname is not None
+        and hostname.lower() == "mcp"
+        and _port == 8001
+        and parsed.path == "/mcp"
+    )
     if (
         parsed.scheme.lower() not in {"http", "https"}
         or not parsed.netloc
@@ -254,7 +262,8 @@ def _validated_mcp_server_url(value: str) -> str:
         or parsed.netloc.endswith(":")
         or (
             parsed.scheme.lower() == "http"
-            and hostname.lower() not in {"localhost", "127.0.0.1", "::1"}
+            and not loopback_http
+            and not compose_service_http
         )
     ):
         raise MCPConfigurationError("MCP server origin is invalid or insecure.")

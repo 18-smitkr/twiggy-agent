@@ -214,6 +214,18 @@ class MCPClientTests(SimpleTestCase):
             "http://localhost:8001/mcp",
         )
 
+        with override_settings(DJANGO_ENV="production"):
+            self.assertEqual(
+                MCPClient(server_url="http://mcp:8001/mcp").server_url,
+                "http://mcp:8001/mcp",
+            )
+            for url in ("http://mcp:8002/mcp", "http://other-service:8001/mcp"):
+                with self.subTest(url=url), self.assertRaises(MCPConfigurationError):
+                    MCPClient(server_url=url)
+        with override_settings(DJANGO_ENV="development"):
+            with self.assertRaises(MCPConfigurationError):
+                MCPClient(server_url="http://mcp:8001/mcp")
+
     def test_discovery_returns_all_eight_allowlisted_tools(self):
         client = MCPClient()
         session = SimpleNamespace(list_tools=AsyncMock(return_value=SimpleNamespace(tools=fake_tools())))

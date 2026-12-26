@@ -1,9 +1,14 @@
 import re
+import json
+import queue
+import threading
+from dataclasses import asdict
 from datetime import datetime, timezone as datetime_timezone
 
 from asgiref.sync import async_to_sync
 from django.conf import settings
-from django.db import transaction
+from django.db import close_old_connections, transaction
+from django.http import StreamingHttpResponse
 from django.shortcuts import get_object_or_404
 from django.utils import timezone
 from rest_framework import generics, status
@@ -25,9 +30,10 @@ from accounts.authentication import (
     CredentialPurposePermission,
     MCPExecutionPermission,
 )
-from genie.agent import MAX_HISTORY_MESSAGES, AgentOutcome, run_agent
+from genie.agent import AgentProgressEvent, MAX_HISTORY_MESSAGES, AgentOutcome, run_agent
 from genie.diagnostics import log_failure, request_correlation_id, safe_http_status
 from genie.mcp_client import MCPClient, TrustedExecutionTransportContext
+from genie.preferences import build_order_preference_memory
 
 from conversations.models import Conversation, Message, PendingAction
 from conversations.services import (
@@ -49,6 +55,7 @@ from conversations.serializers import (
     ExecutionGrantRequestSerializer,
     MessageCreateSerializer,
     MessageSerializer,
+    MessageStreamCreateSerializer,
     SafeMCPOrderPreviewRequestSerializer,
     validate_no_sensitive_tokens,
 )
@@ -71,6 +78,7 @@ _ACTIVE_ORDER_STATUSES = (
     Order.Status.PREPARING,
     Order.Status.OUT_FOR_DELIVERY,
 )
+_STREAM_IDEMPOTENCY_LOCK = threading.Lock()
 
 
 def _unsafe_conversation_response() -> Response:
@@ -874,6 +882,190 @@ class ConversationDetailView(generics.RetrieveAPIView):
         return Conversation.objects.filter(user=self.request.user)
 
 
+def _process_agent_message(
+    request: Request,
+    conversation: Conversation,
+    content: str,
+    user_message: Message,
+    user_token: str,
+    request_id: str,
+    *,
+    progress_callback=None,
+    stream_request_id: str | None = None,
+) -> Response:
+    previous_messages = list(
+        conversation.messages.exclude(pk=user_message.pk)
+        .order_by("-created_at", "-id")[:MAX_HISTORY_MESSAGES]
+    )
+    previous_messages.reverse()
+    try:
+        for message in previous_messages:
+            validate_no_sensitive_tokens(message.content)
+    except SerializerValidationError:
+        return _genie_failure_response(
+            request_id,
+            stage="history_validation",
+            category="unsafe_history",
+        )
+
+    history = [
+        {"role": message.role, "content": message.content}
+        for message in previous_messages
+    ]
+    progress_trace: list[dict[str, str]] = []
+
+    def record_progress(event: AgentProgressEvent) -> None:
+        if not isinstance(event, AgentProgressEvent):
+            return
+        safe_event = {"action": event.action, "label": event.label, "status": event.status}
+        progress_trace.append(safe_event)
+
+    def notify_progress(event: AgentProgressEvent) -> None:
+        if progress_callback is None:
+            return
+        try:
+            progress_callback(event)
+        except Exception:
+            return
+
+    def capture_progress(event: AgentProgressEvent) -> None:
+        record_progress(event)
+        notify_progress(event)
+
+    try:
+        active_orders = list(
+            Order.objects.filter(
+                user=request.user,
+                status__in=_ACTIVE_ORDER_STATUSES,
+            )
+            .order_by("id")
+            .values("id", "status")
+        )
+        preference_memory = build_order_preference_memory(request.user.pk)
+        agent_result = async_to_sync(run_agent)(
+            content,
+            user_token=user_token,
+            history=history,
+            return_outcome=True,
+            profile_city=request.user.city or None,
+            delivery_coordinates_available=(
+                request.user.delivery_latitude is not None
+                and request.user.delivery_longitude is not None
+            ),
+            active_orders=active_orders,
+            preference_memory=preference_memory,
+            on_progress=capture_progress,
+        )
+    except Exception as exc:
+        return _genie_failure_response(
+            request_id,
+            stage=getattr(exc, "stage", "agent_orchestration"),
+            category=getattr(exc, "category", "agent_failure"),
+            http_status=(
+                getattr(exc, "http_status", None)
+                if getattr(exc, "http_status", None) is not None
+                else safe_http_status(exc)
+            ),
+            error_type=getattr(exc, "error_type", None),
+            provider_code=getattr(exc, "provider_code", None),
+        )
+
+    preview_data = None
+    if isinstance(agent_result, AgentOutcome):
+        if agent_result.blocked_action == "preview_order":
+            record_progress(
+                AgentProgressEvent("preview_order", "Preparing order preview", "started")
+            )
+            notify_progress(
+                AgentProgressEvent("preview_order", "Preparing order preview", "started")
+            )
+            try:
+                pending_action, snapshot = _create_preview(request.user, conversation)
+                record_progress(
+                    AgentProgressEvent("preview_order", "Preparing order preview", "completed")
+                )
+                notify_progress(
+                    AgentProgressEvent("preview_order", "Preparing order preview", "completed")
+                )
+                preview_data = {
+                    "pending_action_id": pending_action.pk,
+                    "status": pending_action.status,
+                    "expires_at": pending_action.expires_at,
+                    "order_preview": serialize_order_preview(snapshot),
+                }
+                assistant_content = (
+                    "I've prepared your order preview. Please review it before confirming."
+                )
+            except Exception:
+                record_progress(
+                    AgentProgressEvent("preview_order", "Preparing order preview", "failed")
+                )
+                notify_progress(
+                    AgentProgressEvent("preview_order", "Preparing order preview", "failed")
+                )
+                assistant_content = (
+                    "I couldn't prepare an order preview because your cart is unavailable. "
+                    "Please review your cart and try again."
+                )
+        elif agent_result.blocked_action == "place_order":
+            assistant_content = (
+                "Your order has not been placed. Please confirm the pending order preview "
+                "through the explicit confirmation flow."
+            )
+        elif agent_result.blocked_action == "cancel_order":
+            assistant_content = (
+                "I haven't cancelled an order. Select one of your eligible orders and "
+                "request a cancellation preview, then confirm that preview explicitly."
+            )
+        elif agent_result.blocked_action is None:
+            assistant_content = agent_result.response
+        else:
+            return _genie_failure_response(
+                request_id,
+                stage="response_validation",
+                category="assistant_output_invalid",
+            )
+    elif isinstance(agent_result, str):
+        assistant_content = agent_result
+    else:
+        assistant_content = None
+
+    try:
+        if not isinstance(assistant_content, str) or not assistant_content.strip():
+            return _genie_failure_response(
+                request_id,
+                stage="response_validation",
+                category="assistant_output_invalid",
+            )
+        validate_no_sensitive_tokens(assistant_content)
+    except SerializerValidationError:
+        return _genie_failure_response(
+            request_id,
+            stage="response_validation",
+            category="sensitive_provider_response",
+        )
+
+    assistant_metadata = {"tool_trace": progress_trace}
+    if stream_request_id is not None:
+        assistant_metadata["stream_request_id"] = stream_request_id
+    assistant_message = Message.objects.create(
+        conversation=conversation,
+        role=Message.Role.ASSISTANT,
+        content=assistant_content.strip(),
+        metadata=assistant_metadata,
+    )
+    conversation.updated_at = timezone.now()
+    conversation.save(update_fields=("updated_at",))
+
+    response_data = {
+        "user_message": MessageSerializer(user_message).data,
+        "assistant_message": MessageSerializer(assistant_message).data,
+    }
+    if preview_data is not None:
+        response_data.update(preview_data)
+    return Response(response_data, status=status.HTTP_201_CREATED)
+
+
 class ConversationMessagesView(APIView):
     permission_classes = [IsAuthenticated, CredentialPurposePermission]
 
@@ -915,132 +1107,172 @@ class ConversationMessagesView(APIView):
         conversation.updated_at = timezone.now()
         conversation.save(update_fields=("updated_at",))
 
-        previous_messages = list(
-            conversation.messages.exclude(pk=user_message.pk)
-            .order_by("-created_at", "-id")[:MAX_HISTORY_MESSAGES]
+        return _process_agent_message(
+            request,
+            conversation,
+            content,
+            user_message,
+            user_token,
+            request_id,
         )
-        previous_messages.reverse()
-        try:
-            for message in previous_messages:
-                validate_no_sensitive_tokens(message.content)
-        except SerializerValidationError:
-            return _genie_failure_response(
-                request_id,
-                stage="history_validation",
-                category="unsafe_history",
+
+
+class ConversationMessageStreamView(ConversationMessagesView):
+    """Authenticated SSE wrapper around the same persisted conversation turn."""
+
+    def post(self, request: Request, conversation_id: int):
+        conversation = self.get_conversation(request, conversation_id)
+        serializer = MessageStreamCreateSerializer(data=request.data)
+        serializer.is_valid(raise_exception=True)
+        content = serializer.validated_data["content"]
+        client_request_id = str(serializer.validated_data["request_id"])
+        if request.auth is None:
+            raise AuthenticationFailed("Authentication credentials were not provided.")
+        user_token = str(request.auth)
+        correlation_id = request_correlation_id(request)
+
+        with _STREAM_IDEMPOTENCY_LOCK, transaction.atomic():
+            conversation = Conversation.objects.select_for_update().get(
+                pk=conversation.pk,
+                user=request.user,
             )
+            prior_user_message = Message.objects.filter(
+                conversation=conversation,
+                role=Message.Role.USER,
+                metadata__stream_request_id=client_request_id,
+            ).first()
+            if prior_user_message is not None:
+                if prior_user_message.content != content:
+                    return Response(
+                        {"detail": "This streaming request ID was already used."},
+                        status=status.HTTP_409_CONFLICT,
+                    )
+                prior_assistant_message = Message.objects.filter(
+                    conversation=conversation,
+                    role=Message.Role.ASSISTANT,
+                    metadata__stream_request_id=client_request_id,
+                ).first()
+                if prior_assistant_message is None:
+                    return Response(
+                        {
+                            "detail": (
+                                "This message was already submitted and may still be processing. "
+                                "Check the conversation before retrying."
+                            )
+                        },
+                        status=status.HTTP_409_CONFLICT,
+                    )
+                cached_data = {
+                    "user_message": MessageSerializer(prior_user_message).data,
+                    "assistant_message": MessageSerializer(prior_assistant_message).data,
+                }
+                def cached_stream():
+                    yield ": connected\n\n"
+                    yield (
+                        "event: complete\n"
+                        f"data: {json.dumps(cached_data, ensure_ascii=False, separators=(',', ':'), default=str)}\n\n"
+                    )
 
-        history = [
-            {"role": message.role, "content": message.content}
-            for message in previous_messages
-        ]
+                return self._stream_response(cached_stream(), correlation_id)
 
-        try:
-            active_orders = list(
-                Order.objects.filter(
-                    user=request.user,
-                    status__in=_ACTIVE_ORDER_STATUSES,
+            user_message = Message.objects.create(
+                conversation=conversation,
+                role=Message.Role.USER,
+                content=content,
+                metadata={
+                    "stream_request_id": client_request_id,
+                    "stream_state": "processing",
+                },
+            )
+            conversation.updated_at = timezone.now()
+            conversation.save(update_fields=("updated_at",))
+
+        events: queue.Queue[tuple[str, object]] = queue.Queue()
+
+        def produce() -> None:
+            close_old_connections()
+            try:
+                def send_progress(event: AgentProgressEvent) -> None:
+                    events.put(("progress", asdict(event)))
+
+                result = _process_agent_message(
+                    request,
+                    conversation,
+                    content,
+                    user_message,
+                    user_token,
+                    correlation_id,
+                    progress_callback=send_progress,
+                    stream_request_id=client_request_id,
                 )
-                .order_by("id")
-                .values("id", "status")
-            )
-            agent_result = async_to_sync(run_agent)(
-                content,
-                user_token=user_token,
-                history=history,
-                return_outcome=True,
-                profile_city=request.user.city or None,
-                delivery_coordinates_available=(
-                    request.user.delivery_latitude is not None
-                    and request.user.delivery_longitude is not None
-                ),
-                active_orders=active_orders,
-            )
-        except Exception as exc:
-            return _genie_failure_response(
-                request_id,
-                stage=getattr(exc, "stage", "agent_orchestration"),
-                category=getattr(exc, "category", "agent_failure"),
-                http_status=(
-                    getattr(exc, "http_status", None)
-                    if getattr(exc, "http_status", None) is not None
-                    else safe_http_status(exc)
-                ),
-                error_type=getattr(exc, "error_type", None),
-                provider_code=getattr(exc, "provider_code", None),
-            )
-
-        preview_data = None
-        if isinstance(agent_result, AgentOutcome):
-            if agent_result.blocked_action == "preview_order":
-                try:
-                    pending_action, snapshot = _create_preview(request.user, conversation)
-                    preview_data = {
-                        "pending_action_id": pending_action.pk,
-                        "status": pending_action.status,
-                        "expires_at": pending_action.expires_at,
-                        "order_preview": serialize_order_preview(snapshot),
+                state = "completed" if result.status_code == status.HTTP_201_CREATED else "failed"
+                Message.objects.filter(pk=user_message.pk).update(
+                    metadata={
+                        "stream_request_id": client_request_id,
+                        "stream_state": state,
                     }
-                    assistant_content = (
-                        "I've prepared your order preview. Please review it before confirming."
+                )
+                if result.status_code == status.HTTP_201_CREATED:
+                    events.put(("complete", result.data))
+                else:
+                    events.put(("error", {"status": result.status_code, "body": result.data}))
+            except Exception:
+                Message.objects.filter(pk=user_message.pk).update(
+                    metadata={
+                        "stream_request_id": client_request_id,
+                        "stream_state": "failed",
+                    }
+                )
+                log_failure(
+                    request_id=correlation_id,
+                    stage="stream_response",
+                    category="stream_processing_failed",
+                )
+                events.put(
+                    (
+                        "error",
+                        {
+                            "status": status.HTTP_503_SERVICE_UNAVAILABLE,
+                            "body": {
+                                "detail": (
+                                    "The assistant could not complete your request. "
+                                    "Your message was saved; check your conversation and cart "
+                                    "before retrying."
+                                ),
+                                "request_id": correlation_id,
+                            },
+                        },
                     )
-                except Exception:
-                    assistant_content = (
-                        "I couldn't prepare an order preview because your cart is unavailable. "
-                        "Please review your cart and try again."
-                    )
-            elif agent_result.blocked_action == "place_order":
-                assistant_content = (
-                    "Your order has not been placed. Please confirm the pending order preview "
-                    "through the explicit confirmation flow."
                 )
-            elif agent_result.blocked_action == "cancel_order":
-                assistant_content = (
-                    "I haven't cancelled an order. Select one of your eligible orders and "
-                    "request a cancellation preview, then confirm that preview explicitly."
-                )
-            elif agent_result.blocked_action is None:
-                assistant_content = agent_result.response
-            else:
-                return _genie_failure_response(
-                    request_id,
-                    stage="response_validation",
-                    category="assistant_output_invalid",
-                )
-        elif isinstance(agent_result, str):
-            # Preserve compatibility with existing integrations and test doubles
-            # that still return the legacy response string.
-            assistant_content = agent_result
-        else:
-            assistant_content = None
+            finally:
+                close_old_connections()
+                events.put(("end", None))
 
-        try:
-            if not isinstance(assistant_content, str) or not assistant_content.strip():
-                return _genie_failure_response(
-                    request_id,
-                    stage="response_validation",
-                    category="assistant_output_invalid",
+        worker = threading.Thread(target=produce, daemon=True)
+        worker.start()
+
+        def stream():
+            sequence = 0
+            yield ": connected\n\n"
+            while True:
+                event_name, payload = events.get()
+                if event_name == "end":
+                    break
+                if event_name == "progress":
+                    sequence += 1
+                    payload = {"sequence": sequence, **payload}
+                yield (
+                    f"event: {event_name}\n"
+                    f"data: {json.dumps(payload, ensure_ascii=False, separators=(',', ':'), default=str)}\n\n"
                 )
-            validate_no_sensitive_tokens(assistant_content)
-        except SerializerValidationError:
-            return _genie_failure_response(
-                request_id,
-                stage="response_validation",
-                category="sensitive_provider_response",
-            )
 
-        assistant_message = Message.objects.create(
-            conversation=conversation,
-            role=Message.Role.ASSISTANT,
-            content=assistant_content.strip(),
-        )
-        conversation.updated_at = timezone.now()
-        conversation.save(update_fields=("updated_at",))
+        return self._stream_response(stream(), correlation_id)
 
-        response_data = {
-            "user_message": MessageSerializer(user_message).data,
-            "assistant_message": MessageSerializer(assistant_message).data,
-        }
-        if preview_data is not None:
-            response_data.update(preview_data)
-        return Response(response_data, status=status.HTTP_201_CREATED)
+    @staticmethod
+    def _stream_response(body, correlation_id: str) -> StreamingHttpResponse:
+        response = StreamingHttpResponse(body, content_type="text/event-stream; charset=utf-8")
+        response["Cache-Control"] = "no-cache, no-transform"
+        response["X-Accel-Buffering"] = "no"
+        response["X-Request-ID"] = correlation_id
+        response["Vary"] = "Authorization"
+        return response

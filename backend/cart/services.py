@@ -57,6 +57,11 @@ def validate_dish_for_user(user: User, dish: Dish) -> None:
     if not dish.restaurant.is_open:
         raise CartRuleViolation("This restaurant is currently closed.")
 
+    validate_dish_profile_constraints(user, dish)
+
+
+def validate_dish_profile_constraints(user: User, dish: Dish) -> None:
+    """Check only saved diet and allergen rules, independent of current availability."""
     if not isinstance(dish.is_veg, bool) or not isinstance(dish.contains_egg, bool) or (dish.is_veg and dish.contains_egg):
         raise CartRuleViolation("This dish has invalid dietary classification data.")
     compatible = {
