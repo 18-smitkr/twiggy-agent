@@ -17,6 +17,7 @@ from genie.mcp_client import (
     MCPTool,
     MCPToolExecutionError,
     MCPToolValidationError,
+    MCPProtocolError,
     TrustedExecutionTransportContext,
     _ExecutionGrantAuth,
     TOOL_ACCESS,
@@ -247,6 +248,124 @@ class MCPClientTests(SimpleTestCase):
         value = asyncio.run(client.call_tool(tool_name="view_cart", arguments={}, user_token="user-a"))
         self.assertEqual(value, {"ok": True})
         session.call_tool.assert_awaited_once_with("view_cart", {})
+
+    def test_valid_call_decodes_json_text_content_when_structured_content_is_absent(self):
+        client = MCPClient()
+        expected = [
+            {"external_id": "R-SYN-001", "name": "Synthetic Kitchen"},
+            {"external_id": "R-SYN-002", "name": "Another Synthetic Kitchen"},
+        ]
+        session = SimpleNamespace(
+            list_tools=AsyncMock(return_value=SimpleNamespace(tools=fake_tools())),
+            call_tool=AsyncMock(
+                return_value=SimpleNamespace(
+                    isError=False,
+                    structuredContent=None,
+                    content=[SimpleNamespace(type="text", text=json.dumps(expected))],
+                )
+            ),
+        )
+
+        @asynccontextmanager
+        async def session_context(user_token):
+            yield session
+
+        client._session = session_context
+        value = asyncio.run(
+            client.call_tool(
+                tool_name="search_restaurants",
+                arguments={"city": "Synthetic City"},
+                user_token="user-a",
+            )
+        )
+        self.assertEqual(value, expected)
+
+    def test_valid_call_decodes_multiple_json_text_blocks_as_catalogue_list(self):
+        client = MCPClient()
+        expected = [
+            {"external_id": "R-SYN-001", "name": "Synthetic Kitchen"},
+            {"external_id": "R-SYN-002", "name": "Another Synthetic Kitchen"},
+        ]
+        session = SimpleNamespace(
+            list_tools=AsyncMock(return_value=SimpleNamespace(tools=fake_tools())),
+            call_tool=AsyncMock(
+                return_value=SimpleNamespace(
+                    isError=False,
+                    structuredContent=None,
+                    content=[
+                        SimpleNamespace(type="text", text=json.dumps(item))
+                        for item in expected
+                    ],
+                )
+            ),
+        )
+
+        @asynccontextmanager
+        async def session_context(user_token):
+            yield session
+
+        client._session = session_context
+        value = asyncio.run(
+            client.call_tool(
+                tool_name="search_restaurants",
+                arguments={"city": "Synthetic City"},
+                user_token="user-a",
+            )
+        )
+        self.assertEqual(value, expected)
+
+    def test_valid_call_preserves_empty_catalogue_result(self):
+        client = MCPClient()
+        session = SimpleNamespace(
+            list_tools=AsyncMock(return_value=SimpleNamespace(tools=fake_tools())),
+            call_tool=AsyncMock(
+                return_value=SimpleNamespace(
+                    isError=False, structuredContent=None, content=[]
+                )
+            ),
+        )
+
+        @asynccontextmanager
+        async def session_context(user_token):
+            yield session
+
+        client._session = session_context
+        value = asyncio.run(
+            client.call_tool(
+                tool_name="search_restaurants",
+                arguments={"city": "Synthetic City"},
+                user_token="user-a",
+            )
+        )
+        self.assertEqual(value, [])
+
+    def test_call_rejects_non_json_text_content_without_exposing_it(self):
+        client = MCPClient()
+        session = SimpleNamespace(
+            list_tools=AsyncMock(return_value=SimpleNamespace(tools=fake_tools())),
+            call_tool=AsyncMock(
+                return_value=SimpleNamespace(
+                    isError=False,
+                    structuredContent=None,
+                    content=[SimpleNamespace(type="text", text="private-diagnostic-text")],
+                )
+            ),
+        )
+
+        @asynccontextmanager
+        async def session_context(user_token):
+            yield session
+
+        client._session = session_context
+        with self.assertRaises(MCPProtocolError) as caught:
+            asyncio.run(
+                client.call_tool(
+                    tool_name="search_restaurants",
+                    arguments={"city": "Synthetic City"},
+                    user_token="user-a",
+                )
+            )
+        self.assertNotIn("private-diagnostic-text", str(caught.exception))
 
     def test_execution_context_headers_are_scoped_to_one_tools_call(self):
         client = MCPClient()

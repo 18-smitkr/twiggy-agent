@@ -41,6 +41,15 @@ ALLOWED_TOOL_NAMES = frozenset(TOOL_ACCESS)
 class MCPClientError(RuntimeError):
     """Safe base class for MCP connection, protocol, and invocation failures."""
 
+    def __init__(self, message: str, *, status_code: int | None = None):
+        super().__init__(message)
+        self.status_code = (
+            status_code
+            if isinstance(status_code, int) and not isinstance(status_code, bool)
+            and 100 <= status_code <= 599
+            else None
+        )
+
 
 class MCPConfigurationError(MCPClientError):
     pass
@@ -327,7 +336,8 @@ class MCPClient:
             except HTTPError as exc:
                 exc.close()
                 raise MCPAuthenticationError(
-                    "Could not obtain a restricted MCP credential."
+                    "Could not obtain a restricted MCP credential.",
+                    status_code=exc.code,
                 ) from None
             except (URLError, TimeoutError, ValueError, OSError):
                 raise MCPAuthenticationError(
@@ -385,11 +395,17 @@ class MCPClient:
         except Exception as exc:
             status = getattr(getattr(exc, "response", None), "status_code", None)
             if status in (401, 403):
-                raise MCPAuthenticationError("MCP authentication failed. Sign in again and retry.") from None
+                raise MCPAuthenticationError(
+                    "MCP authentication failed. Sign in again and retry.",
+                    status_code=status,
+                ) from None
             if isinstance(exc, (TimeoutError, asyncio.TimeoutError)):
                 raise MCPConnectionError("MCP server connection timed out.") from None
             if status is not None:
-                raise MCPConnectionError(f"MCP server rejected the connection (HTTP {status}).") from None
+                raise MCPConnectionError(
+                    f"MCP server rejected the connection (HTTP {status}).",
+                    status_code=status,
+                ) from None
             raise MCPConnectionError("Could not connect to the MCP server.") from None
 
     async def discover_tools(self, *, user_token: str) -> list[MCPTool]:
@@ -452,7 +468,25 @@ class MCPClient:
         structured = getattr(result, "structuredContent", None)
         if structured is not None:
             return structured
-        return getattr(result, "content", result)
+        content = getattr(result, "content", None)
+        if not isinstance(content, list):
+            raise MCPProtocolError("MCP tool returned an unsupported result shape.")
+        decoded_content = []
+        for block in content:
+            if getattr(block, "type", None) != "text":
+                raise MCPProtocolError("MCP tool returned an unsupported content block.")
+            text = getattr(block, "text", None)
+            if not isinstance(text, str):
+                raise MCPProtocolError("MCP tool returned an invalid text result.")
+            try:
+                decoded_content.append(json.loads(text))
+            except (json.JSONDecodeError, TypeError):
+                raise MCPProtocolError("MCP tool returned a non-JSON result.") from None
+        if not decoded_content:
+            return []
+        if len(decoded_content) == 1:
+            return decoded_content[0]
+        return decoded_content
 
 
 async def to_gemini_declarations(tools: list[MCPTool]) -> list[Any]:

@@ -1,4 +1,5 @@
 import asyncio
+import json
 from copy import deepcopy
 from types import SimpleNamespace
 from unittest.mock import AsyncMock, Mock, patch
@@ -6,8 +7,21 @@ from unittest.mock import AsyncMock, Mock, patch
 from django.test import SimpleTestCase, override_settings
 from google.genai import interactions, types
 
-from genie.agent import AgentOutcome, GenieAgentError, _gemini_interaction_tools, run_agent
-from genie.mcp_client import MCPClientError
+from genie.agent import (
+    AgentOutcome,
+    GenieAgentError,
+    NO_ACTIVE_ORDERS_MESSAGE,
+    _gemini_interaction_tools,
+    run_agent,
+)
+from genie.mcp_client import (
+    MCPAuthenticationError,
+    MCPClientError,
+    MCPConnectionError,
+    MCPProtocolError,
+    MCPTool,
+)
+from genie.diagnostics import safe_error_type, safe_http_status, safe_provider_code
 
 
 def interaction(*, output=None, calls=(), interaction_id="interaction-1"):
@@ -22,6 +36,7 @@ def call(name="view_cart", arguments=None, call_id="call-1"):
     return {"name": name, "arguments": {} if arguments is None else arguments, "id": call_id}
 
 
+@override_settings(MODEL_PROVIDER="gemini")
 class GenieAgentTests(SimpleTestCase):
     def test_actual_genai_declaration_and_schema_convert_to_interactions_function(self):
         declaration = types.FunctionDeclaration(
@@ -64,7 +79,7 @@ class GenieAgentTests(SimpleTestCase):
         }]
         return gemini, mcp, declarations
 
-    def run_mocked(self, responses, *, mcp=None, declarations=None, **kwargs):
+    def run_mocked(self, responses, *, message="Please help", mcp=None, declarations=None, **kwargs):
         gemini, default_mcp, default_declarations = self.setup_mocks(responses)
         mcp = mcp or default_mcp
         if not hasattr(mcp, "get_delegated_token"):
@@ -74,9 +89,27 @@ class GenieAgentTests(SimpleTestCase):
             "genie.agent.to_gemini_declarations", new=AsyncMock(return_value=declarations)
         ):
             result = asyncio.run(run_agent(
-                "Please help", user_token="private-jwt", mcp_client=mcp, **kwargs
+                message, user_token="private-jwt", mcp_client=mcp, **kwargs
             ))
         return result, gemini, mcp
+
+    def run_tracking_mocked(self, message, *, active_orders, mcp=None, history=None):
+        mcp = mcp or SimpleNamespace(
+            get_delegated_token=AsyncMock(return_value="restricted-mcp-token"),
+            discover_tools=AsyncMock(return_value=[SimpleNamespace(name="track_order")]),
+            call_tool=AsyncMock(return_value={"id": 6, "status": "OUT_FOR_DELIVERY"}),
+        )
+        provider = Mock(side_effect=AssertionError("tracking should not call a model"))
+        with patch("genie.agent._create_model_adapter", provider):
+            outcome = asyncio.run(run_agent(
+                message,
+                user_token="private-jwt",
+                history=history,
+                mcp_client=mcp,
+                active_orders=active_orders,
+                return_outcome=True,
+            ))
+        return outcome, mcp, provider
 
     def test_normal_response_without_tool_calls(self):
         result, gemini, mcp = self.run_mocked([interaction(output="Hello there")])
@@ -86,6 +119,363 @@ class GenieAgentTests(SimpleTestCase):
         self.assertEqual(kwargs["input"], "Please help")
         self.assertNotIn("private-jwt", repr(kwargs))
         self.assertEqual(kwargs["tools"][0]["type"], "function")
+
+    def test_recommendation_instructions_use_saved_city_and_location_state(self):
+        for city, coordinates_available in (("Bengaluru", False), ("Mysuru", True)):
+            with self.subTest(city=city, coordinates_available=coordinates_available):
+                _result, gemini, _mcp = self.run_mocked(
+                    [interaction(output="Here are three options.")],
+                    profile_city=city,
+                    delivery_coordinates_available=coordinates_available,
+                )
+                instructions = gemini.interactions.create.call_args.kwargs[
+                    "system_instruction"
+                ]
+                self.assertIn(f'"saved_profile_city":"{city}"', instructions)
+                self.assertIn(
+                    f'"delivery_coordinates_available":{str(coordinates_available).lower()}',
+                    instructions,
+                )
+                self.assertIn("never ask for a city that is already known", instructions)
+                self.assertIn("do not ask them to share precise coordinates in chat", instructions)
+                self.assertIn("Keep recommendations concise and readable", instructions)
+
+    def test_no_active_orders_is_reported_from_the_authoritative_snapshot(self):
+        outcome, mcp, provider = self.run_tracking_mocked(
+            "what is the status of my order?",
+            active_orders=[],
+        )
+
+        self.assertEqual(outcome, AgentOutcome(response=NO_ACTIVE_ORDERS_MESSAGE, blocked_action=None))
+        mcp.get_delegated_token.assert_not_awaited()
+        provider.assert_not_called()
+
+    def test_single_active_order_is_tracked_through_the_owned_order_tool(self):
+        mcp = SimpleNamespace(
+            get_delegated_token=AsyncMock(return_value="restricted-mcp-token"),
+            discover_tools=AsyncMock(return_value=[SimpleNamespace(name="track_order")]),
+            call_tool=AsyncMock(return_value={"id": 6, "status": "PREPARING"}),
+        )
+        outcome, mcp, _provider = self.run_tracking_mocked(
+            "what is the status of my order?",
+            active_orders=[{"id": 6, "status": "PLACED"}],
+            mcp=mcp,
+        )
+
+        self.assertEqual(
+            outcome,
+            AgentOutcome(response="Order #6 is currently Preparing.", blocked_action=None),
+        )
+        mcp.call_tool.assert_awaited_once_with(
+            tool_name="track_order",
+            arguments={"order_id": 6},
+            user_token="restricted-mcp-token",
+        )
+
+    def test_multiple_active_orders_without_an_id_ask_for_clarification(self):
+        outcome, mcp, _provider = self.run_tracking_mocked(
+            "what is the status of my orders?",
+            active_orders=[
+                {"id": 4, "status": "PLACED"},
+                {"id": 5, "status": "ACCEPTED"},
+                {"id": 6, "status": "OUT_FOR_DELIVERY"},
+            ],
+        )
+
+        self.assertEqual(
+            outcome.response,
+            "Your active orders are #4 (PLACED), #5 (ACCEPTED), #6 (OUT_FOR_DELIVERY). "
+            "Which order would you like me to track?",
+        )
+        mcp.get_delegated_token.assert_not_awaited()
+
+    def test_unrelated_food_question_does_not_enter_order_tracking_clarification(self):
+        mcp = SimpleNamespace(
+            discover_tools=AsyncMock(return_value=[SimpleNamespace(name="track_order")]),
+            call_tool=AsyncMock(),
+        )
+        outcome, gemini, mcp = self.run_mocked(
+            [interaction(output="Yes, bananas can be part of a balanced winter diet.")],
+            message="Can I eat banana in winter?",
+            mcp=mcp,
+            active_orders=[
+                {"id": 4, "status": "PLACED"},
+                {"id": 5, "status": "ACCEPTED"},
+            ],
+            history=[{
+                "role": "assistant",
+                "content": "Your active orders are #4 and #5. Which order would you like me to track?",
+            }],
+            return_outcome=True,
+        )
+
+        self.assertEqual(
+            outcome.response,
+            "Yes, bananas can be part of a balanced winter diet.",
+        )
+        self.assertEqual(gemini.interactions.create.call_count, 1)
+        mcp.call_tool.assert_not_awaited()
+
+    def test_provider_tracking_call_for_unrelated_food_question_is_rejected(self):
+        mcp = SimpleNamespace(
+            discover_tools=AsyncMock(return_value=[SimpleNamespace(name="track_order")]),
+            call_tool=AsyncMock(),
+        )
+        outcome, gemini, mcp = self.run_mocked(
+            [
+                interaction(calls=[call("track_order", {"order_id": 5})]),
+                interaction(output="Bananas are available as a food option.")
+            ],
+            message="Can I eat banana in winter?",
+            mcp=mcp,
+            active_orders=[
+                {"id": 4, "status": "PLACED"},
+                {"id": 5, "status": "ACCEPTED"},
+            ],
+            return_outcome=True,
+        )
+
+        self.assertEqual(outcome.response, "Bananas are available as a food option.")
+        self.assertEqual(gemini.interactions.create.call_count, 2)
+        mcp.call_tool.assert_not_awaited()
+
+    def test_food_order_quantity_and_price_are_not_order_ids_after_clarification(self):
+        for message in (
+            "Can I order 2 pizzas for ₹500?",
+            "Please get 3 samosas for delivery.",
+        ):
+            with self.subTest(message=message):
+                mcp = SimpleNamespace(
+                    discover_tools=AsyncMock(return_value=[SimpleNamespace(name="track_order")]),
+                    call_tool=AsyncMock(),
+                )
+                outcome, _gemini, mcp = self.run_mocked(
+                    [interaction(output="I can help with that food request.")],
+                    message=message,
+                    mcp=mcp,
+                    active_orders=[
+                        {"id": 4, "status": "PLACED"},
+                        {"id": 5, "status": "ACCEPTED"},
+                    ],
+                    history=[{
+                        "role": "assistant",
+                        "content": "Your active orders are #4 and #5. Which order would you like me to track?",
+                    }],
+                    return_outcome=True,
+                )
+
+                self.assertEqual(outcome.response, "I can help with that food request.")
+                mcp.call_tool.assert_not_awaited()
+
+    def test_ordering_and_cancellation_intents_leave_tracking_clarification_flow(self):
+        history = [{
+            "role": "assistant",
+            "content": "Your active orders are #4 and #5. Which order would you like me to track?",
+        }]
+        active_orders = [
+            {"id": 4, "status": "PLACED"},
+            {"id": 5, "status": "ACCEPTED"},
+        ]
+        add_mcp = SimpleNamespace(
+            discover_tools=AsyncMock(return_value=[SimpleNamespace(name="add_to_cart")]),
+            call_tool=AsyncMock(return_value={"added": True}),
+        )
+        added, _gemini, add_mcp = self.run_mocked(
+            [
+                interaction(calls=[call("add_to_cart", {"dish_id": "D-SYN-1", "quantity": 2})]),
+                interaction(output="Added two synthetic dishes to your cart."),
+            ],
+            message="Add 2 samosas for ₹100.",
+            mcp=add_mcp,
+            active_orders=active_orders,
+            history=history,
+        )
+        self.assertEqual(added, "Added two synthetic dishes to your cart.")
+        add_mcp.call_tool.assert_awaited_once_with(
+            tool_name="add_to_cart",
+            arguments={"dish_id": "D-SYN-1", "quantity": 2},
+            user_token="restricted-mcp-token",
+        )
+
+        cancel_mcp = SimpleNamespace(
+            discover_tools=AsyncMock(return_value=[SimpleNamespace(name="cancel_order")]),
+            call_tool=AsyncMock(),
+        )
+        cancelled, _gemini, cancel_mcp = self.run_mocked(
+            [interaction(calls=[call("cancel_order", {"order_id": 5})])],
+            message="Cancel order #5.",
+            mcp=cancel_mcp,
+            active_orders=active_orders,
+            history=history,
+            return_outcome=True,
+        )
+        self.assertEqual(cancelled, AgentOutcome(response=None, blocked_action="cancel_order"))
+        cancel_mcp.call_tool.assert_not_awaited()
+
+    def test_explicit_order_id_resolves_before_multiple_order_clarification(self):
+        for message in ("track order 6", "track order #6"):
+            with self.subTest(message=message):
+                mcp = SimpleNamespace(
+                    get_delegated_token=AsyncMock(return_value="restricted-mcp-token"),
+                    discover_tools=AsyncMock(return_value=[SimpleNamespace(name="track_order")]),
+                    call_tool=AsyncMock(return_value={"id": 6, "status": "OUT_FOR_DELIVERY"}),
+                )
+                outcome, mcp, _provider = self.run_tracking_mocked(
+                    message,
+                    active_orders=[
+                        {"id": 4, "status": "PLACED"},
+                        {"id": 5, "status": "ACCEPTED"},
+                        {"id": 6, "status": "PREPARING"},
+                    ],
+                    mcp=mcp,
+                )
+
+                self.assertEqual(
+                    outcome,
+                    AgentOutcome(response="Order #6 is currently Out For Delivery.", blocked_action=None),
+                )
+                mcp.call_tool.assert_awaited_once_with(
+                    tool_name="track_order",
+                    arguments={"order_id": 6},
+                    user_token="restricted-mcp-token",
+                )
+
+    def test_provider_cannot_choose_among_multiple_orders_without_user_selection(self):
+        mcp = SimpleNamespace(
+            discover_tools=AsyncMock(return_value=[SimpleNamespace(name="track_order")]),
+            call_tool=AsyncMock(),
+        )
+        outcome, _gemini, mcp = self.run_mocked(
+            [interaction(calls=[call("track_order", {"order_id": 6})])],
+            message="What is the status of my orders?",
+            mcp=mcp,
+            active_orders=[
+                {"id": 4, "status": "PLACED"},
+                {"id": 5, "status": "ACCEPTED"},
+                {"id": 6, "status": "PREPARING"},
+            ],
+            return_outcome=True,
+        )
+
+        self.assertEqual(
+            outcome,
+            AgentOutcome(
+                response=(
+                    "Your active orders are #4 (PLACED), #5 (ACCEPTED), #6 (PREPARING). "
+                    "Which order would you like me to track?"
+                ),
+                blocked_action=None,
+            ),
+        )
+        mcp.call_tool.assert_not_awaited()
+
+    def test_explicit_unowned_order_id_is_not_disclosed_or_tracked(self):
+        outcome, mcp, _provider = self.run_tracking_mocked(
+            "track order 99",
+            active_orders=[
+                {"id": 4, "status": "PLACED"},
+                {"id": 6, "status": "OUT_FOR_DELIVERY"},
+            ],
+        )
+
+        self.assertEqual(
+            outcome,
+            AgentOutcome(
+                response="I couldn't find active order #99 in your account.",
+                blocked_action=None,
+            ),
+        )
+        mcp.call_tool.assert_not_awaited()
+
+    def test_contextual_numeric_selection_resolves_the_previous_question(self):
+        mcp = SimpleNamespace(
+            get_delegated_token=AsyncMock(return_value="restricted-mcp-token"),
+            discover_tools=AsyncMock(return_value=[SimpleNamespace(name="track_order")]),
+            call_tool=AsyncMock(return_value={"id": 6, "status": "DELIVERED"}),
+        )
+        outcome, mcp, _provider = self.run_tracking_mocked(
+            "6",
+            active_orders=[
+                {"id": 4, "status": "PLACED"},
+                {"id": 5, "status": "ACCEPTED"},
+                {"id": 6, "status": "OUT_FOR_DELIVERY"},
+            ],
+            history=[{
+                "role": "assistant",
+                "content": "Your active orders are #4, #5, and #6. Which order would you like me to track?",
+            }],
+            mcp=mcp,
+        )
+
+        self.assertEqual(
+            outcome,
+            AgentOutcome(response="Order #6 is currently Delivered.", blocked_action=None),
+        )
+        mcp.call_tool.assert_awaited_once_with(
+            tool_name="track_order",
+            arguments={"order_id": 6},
+            user_token="restricted-mcp-token",
+        )
+
+    def test_contextual_ordinal_selection_resolves_the_displayed_order_list(self):
+        mcp = SimpleNamespace(
+            get_delegated_token=AsyncMock(return_value="restricted-mcp-token"),
+            discover_tools=AsyncMock(return_value=[SimpleNamespace(name="track_order")]),
+            call_tool=AsyncMock(return_value={"id": 5, "status": "ACCEPTED"}),
+        )
+        outcome, mcp, _provider = self.run_tracking_mocked(
+            "the second one",
+            active_orders=[
+                {"id": 4, "status": "PLACED"},
+                {"id": 5, "status": "ACCEPTED"},
+                {"id": 6, "status": "OUT_FOR_DELIVERY"},
+            ],
+            history=[{
+                "role": "assistant",
+                "content": "Your active orders are #4, #5, and #6. Which order would you like me to track?",
+            }],
+            mcp=mcp,
+        )
+
+        self.assertEqual(
+            outcome,
+            AgentOutcome(response="Order #5 is currently Accepted.", blocked_action=None),
+        )
+        mcp.call_tool.assert_awaited_once_with(
+            tool_name="track_order",
+            arguments={"order_id": 5},
+            user_token="restricted-mcp-token",
+        )
+
+    def test_invalid_or_foreign_order_id_is_not_disclosed_or_tracked(self):
+        outcome, mcp, _provider = self.run_tracking_mocked(
+            "track order 99",
+            active_orders=[{"id": 4, "status": "PLACED"}],
+        )
+
+        self.assertEqual(
+            outcome.response,
+            "I couldn't find active order #99 in your account.",
+        )
+        self.assertNotIn("another user", outcome.response.lower())
+        mcp.get_delegated_token.assert_not_awaited()
+        mcp.call_tool.assert_not_awaited()
+
+    def test_tracking_service_failure_is_reported_without_inventing_status(self):
+        mcp = SimpleNamespace(
+            get_delegated_token=AsyncMock(return_value="restricted-mcp-token"),
+            discover_tools=AsyncMock(return_value=[SimpleNamespace(name="track_order")]),
+            call_tool=AsyncMock(side_effect=MCPClientError("private tracking failure")),
+        )
+        outcome, mcp, _provider = self.run_tracking_mocked(
+            "track order 6",
+            active_orders=[{"id": 6, "status": "PLACED"}],
+            mcp=mcp,
+        )
+
+        self.assertIn("couldn't retrieve the status for order #6", outcome.response)
+        self.assertNotIn("PLACED", outcome.response)
+        mcp.call_tool.assert_awaited_once()
 
     def test_structured_mode_returns_normal_response(self):
         result, _gemini, _mcp = self.run_mocked(
@@ -181,7 +571,8 @@ class GenieAgentTests(SimpleTestCase):
         self.assertEqual(followup["input"][0]["name"], "view_cart")
         self.assertIn("tools", followup)
 
-    def test_multiple_tool_calling_rounds(self):
+    @override_settings(GEMINI_TIMEOUT_SECONDS=7)
+    def test_multiple_tool_calling_rounds_use_bounded_interactions(self):
         mcp = SimpleNamespace(
             discover_tools=AsyncMock(return_value=[SimpleNamespace(name=name) for name in {
                 "search_restaurants", "get_menu", "add_to_cart", "view_cart",
@@ -197,6 +588,254 @@ class GenieAgentTests(SimpleTestCase):
         self.assertEqual(result, "Done")
         self.assertEqual(mcp.call_tool.await_count, 2)
         self.assertEqual(gemini.interactions.create.call_args_list[2].kwargs["previous_interaction_id"], "i2")
+        self.assertEqual(
+            [call.kwargs["timeout"] for call in gemini.interactions.create.call_args_list],
+            [7, 7, 7],
+        )
+
+    def test_provider_429_and_503_are_sanitized_and_not_retried(self):
+        for provider_error in (
+            RuntimeError("HTTP 429 RESOURCE_EXHAUSTED private quota details"),
+            RuntimeError("HTTP 503 UNAVAILABLE private service details"),
+        ):
+            gemini, mcp, declarations = self.setup_mocks([provider_error])
+            with self.subTest(error=str(provider_error)), patch(
+                "genie.agent.get_client", return_value=gemini
+            ), patch(
+                "genie.agent.to_gemini_declarations",
+                new=AsyncMock(return_value=declarations),
+            ), self.assertRaises(GenieAgentError) as caught:
+                asyncio.run(
+                    run_agent("Please help", user_token="private-jwt", mcp_client=mcp)
+                )
+            self.assertNotIn("private quota details", str(caught.exception))
+            self.assertNotIn("private service details", str(caught.exception))
+            self.assertEqual(gemini.interactions.create.call_count, 1)
+
+    def test_failure_metadata_distinguishes_credential_exchange_and_mcp_discovery(self):
+        cases = (
+            (
+                "credential_exchange",
+                MCPAuthenticationError("secret exchange detail", status_code=401),
+                "credential_exchange",
+                "credential_exchange_failed",
+                401,
+            ),
+            (
+                "mcp_connectivity",
+                MCPConnectionError("secret MCP detail", status_code=503),
+                "mcp_connectivity",
+                "mcp_connection_failed",
+                503,
+            ),
+            (
+                "tool_discovery",
+                MCPProtocolError("secret tool schema detail"),
+                "tool_discovery",
+                "invalid_tool_contract",
+                None,
+            ),
+        )
+        for name, error, stage, category, http_status in cases:
+            with self.subTest(name=name):
+                mcp = SimpleNamespace(
+                    get_delegated_token=AsyncMock(
+                        side_effect=error if name == "credential_exchange" else None,
+                        return_value="restricted-mcp-token",
+                    ),
+                    discover_tools=AsyncMock(
+                        side_effect=error if name != "credential_exchange" else None,
+                        return_value=[SimpleNamespace(name="view_cart")],
+                    ),
+                )
+                with self.assertRaises(GenieAgentError) as caught:
+                    self.run_mocked([interaction(output="ok")], mcp=mcp)
+                self.assertEqual(caught.exception.stage, stage)
+                self.assertEqual(caught.exception.category, category)
+                self.assertEqual(caught.exception.http_status, http_status)
+                self.assertNotIn("secret", str(caught.exception))
+
+    def test_failure_metadata_distinguishes_provider_and_response_validation(self):
+        gemini, mcp, declarations = self.setup_mocks([RuntimeError("private detail")])
+        with patch("genie.agent.get_client", return_value=gemini), patch(
+            "genie.agent.to_gemini_declarations", new=AsyncMock(return_value=declarations)
+        ), self.assertRaises(GenieAgentError) as provider_failure:
+            asyncio.run(run_agent(
+                "Please help", user_token="private-jwt", mcp_client=mcp
+            ))
+        self.assertEqual(provider_failure.exception.stage, "provider_request")
+        self.assertEqual(provider_failure.exception.category, "provider_request_failed")
+        self.assertEqual(provider_failure.exception.error_type, "RuntimeError")
+
+        gemini, mcp, declarations = self.setup_mocks([interaction(output="")])
+        with patch("genie.agent.get_client", return_value=gemini), patch(
+            "genie.agent.to_gemini_declarations", new=AsyncMock(return_value=declarations)
+        ), self.assertRaises(GenieAgentError) as invalid_response:
+            asyncio.run(run_agent(
+                "Please help", user_token="private-jwt", mcp_client=mcp
+            ))
+        self.assertEqual(invalid_response.exception.stage, "response_validation")
+        self.assertEqual(invalid_response.exception.category, "empty_provider_response")
+
+    def test_provider_exception_diagnostics_keep_only_safe_status_and_code(self):
+        error = SimpleNamespace(
+            status=SimpleNamespace(name="RESOURCE_EXHAUSTED"),
+            code=429,
+        )
+        self.assertEqual(safe_error_type(error), "SimpleNamespace")
+        self.assertEqual(safe_http_status(error), 429)
+        self.assertEqual(safe_provider_code(error), "RESOURCE_EXHAUSTED")
+        unsafe = SimpleNamespace(status="private account detail", code="not an HTTP status")
+        self.assertIsNone(safe_provider_code(unsafe))
+        self.assertIsNone(safe_http_status(unsafe))
+
+    def test_followup_provider_failure_does_not_retry_state_changing_tool(self):
+        gemini, mcp, declarations = self.setup_mocks([
+            interaction(calls=[call("add_to_cart", {"dish_id": "D-SYN-1", "quantity": 1})]),
+            RuntimeError("HTTP 503 UNAVAILABLE provider detail"),
+        ])
+        with patch("genie.agent.get_client", return_value=gemini), patch(
+            "genie.agent.to_gemini_declarations",
+            new=AsyncMock(return_value=declarations),
+        ), self.assertRaises(GenieAgentError) as caught:
+            asyncio.run(
+                run_agent("Add the synthetic dish", user_token="private-jwt", mcp_client=mcp)
+            )
+        self.assertNotIn("provider detail", str(caught.exception))
+        self.assertEqual(gemini.interactions.create.call_count, 2)
+        mcp.call_tool.assert_awaited_once_with(
+            tool_name="add_to_cart",
+            arguments={"dish_id": "D-SYN-1", "quantity": 1},
+            user_token="restricted-mcp-token",
+        )
+
+    @override_settings(
+        MODEL_PROVIDER="openai",
+        OPENAI_MODEL="gpt-synthetic-test",
+        OPENAI_TIMEOUT_SECONDS=11,
+    )
+    def test_openai_manual_tool_call_and_result_continuation(self):
+        client = SimpleNamespace(responses=SimpleNamespace(create=Mock(side_effect=[
+            SimpleNamespace(
+                id="resp_synthetic_1",
+                output=[SimpleNamespace(
+                    type="function_call",
+                    name="add_to_cart",
+                    arguments='{"dish_id":"D-SYN-1","quantity":1}',
+                    call_id="call_synthetic_1",
+                )],
+                output_text=None,
+            ),
+            SimpleNamespace(id="resp_synthetic_2", output=[], output_text="Added the synthetic dish."),
+        ])))
+        tool = MCPTool(
+            name="add_to_cart",
+            description="Add a dish to the cart.",
+            input_schema={
+                "type": "object",
+                "properties": {"dish_id": {"type": "string"}, "quantity": {"type": "integer"}},
+                "required": ["dish_id", "quantity"],
+            },
+            access="state_changing",
+        )
+        mcp = SimpleNamespace(
+            get_delegated_token=AsyncMock(return_value="delegated-mcp-token"),
+            discover_tools=AsyncMock(return_value=[tool]),
+            call_tool=AsyncMock(return_value={"added": True}),
+        )
+        with patch("genie.agent.get_openai_client", return_value=client):
+            result = asyncio.run(run_agent(
+                "Add the synthetic dish.",
+                user_token="application-jwt-secret",
+                history=[{"role": "user", "content": "I am hungry."}],
+                mcp_client=mcp,
+            ))
+        self.assertEqual(result, "Added the synthetic dish.")
+        mcp.call_tool.assert_awaited_once_with(
+            tool_name="add_to_cart",
+            arguments={"dish_id": "D-SYN-1", "quantity": 1},
+            user_token="delegated-mcp-token",
+        )
+        first_request = client.responses.create.call_args_list[0].kwargs
+        self.assertEqual(first_request["input"][0], {"role": "user", "content": "I am hungry."})
+        self.assertEqual(first_request["timeout"], 11)
+        continuation = client.responses.create.call_args_list[1].kwargs
+        self.assertEqual(continuation["previous_response_id"], "resp_synthetic_1")
+        self.assertEqual(continuation["input"][0]["call_id"], "call_synthetic_1")
+        self.assertIn('"added":true', continuation["input"][0]["output"])
+        self.assertNotIn("application-jwt-secret", repr(client.responses.create.call_args_list))
+        self.assertNotIn("delegated-mcp-token", repr(client.responses.create.call_args_list))
+
+    @override_settings(MODEL_PROVIDER="openai", OPENAI_MODEL="gpt-synthetic-test")
+    def test_openai_consequential_call_still_requires_explicit_authorization(self):
+        client = SimpleNamespace(responses=SimpleNamespace(create=Mock(return_value=SimpleNamespace(
+            id="resp_synthetic",
+            output=[SimpleNamespace(
+                type="function_call",
+                name="place_order",
+                arguments='{"confirmation_id":"pending-action:1:2"}',
+                call_id="call_place",
+            )],
+            output_text=None,
+        ))))
+        tool = MCPTool(
+            name="place_order",
+            description="Place a confirmed order.",
+            input_schema={
+                "type": "object",
+                "properties": {"confirmation_id": {"type": "string"}},
+                "required": ["confirmation_id"],
+            },
+            access="consequential",
+        )
+        mcp = SimpleNamespace(
+            get_delegated_token=AsyncMock(return_value="delegated-mcp-token"),
+            discover_tools=AsyncMock(return_value=[tool]),
+            call_tool=AsyncMock(),
+        )
+        with patch("genie.agent.get_openai_client", return_value=client):
+            result = asyncio.run(run_agent(
+                "Place my order.",
+                user_token="application-jwt-secret",
+                mcp_client=mcp,
+                return_outcome=True,
+            ))
+        self.assertEqual(result, AgentOutcome(response=None, blocked_action="place_order"))
+        mcp.call_tool.assert_not_awaited()
+
+    @override_settings(MODEL_PROVIDER="openai", OPENAI_MODEL="gpt-synthetic-test")
+    def test_openai_followup_failure_does_not_repeat_add_to_cart(self):
+        client = SimpleNamespace(responses=SimpleNamespace(create=Mock(side_effect=[
+            SimpleNamespace(
+                id="resp_synthetic_1",
+                output=[SimpleNamespace(
+                    type="function_call",
+                    name="add_to_cart",
+                    arguments='{"dish_id":"D-SYN-1","quantity":1}',
+                    call_id="call_synthetic_1",
+                )],
+                output_text=None,
+            ),
+            RuntimeError("private provider error"),
+        ])))
+        tool = MCPTool(
+            name="add_to_cart",
+            description="Add a dish to the cart.",
+            input_schema={"type": "object", "properties": {}},
+            access="state_changing",
+        )
+        mcp = SimpleNamespace(
+            get_delegated_token=AsyncMock(return_value="delegated-mcp-token"),
+            discover_tools=AsyncMock(return_value=[tool]),
+            call_tool=AsyncMock(return_value={"added": True}),
+        )
+        with patch("genie.agent.get_openai_client", return_value=client), self.assertRaises(
+            GenieAgentError
+        ) as caught:
+            asyncio.run(run_agent("Add this dish.", user_token="application-jwt-secret", mcp_client=mcp))
+        self.assertNotIn("private provider error", str(caught.exception))
+        self.assertEqual(client.responses.create.call_count, 2)
+        mcp.call_tool.assert_awaited_once()
 
     def test_jwt_forwarded_only_to_mcp(self):
         result, gemini, mcp = self.run_mocked([
@@ -241,6 +880,70 @@ class GenieAgentTests(SimpleTestCase):
         self.assertEqual(result, "Done")
         function_result = gemini.interactions.create.call_args_list[1].kwargs["input"][0]
         self.assertNotIn("is_error", function_result)
+
+    def test_catalog_search_result_over_default_limit_reaches_gemini_safely(self):
+        restaurants = [
+            {
+                "id": index,
+                "external_id": f"R{index:03d}",
+                "name": f"Synthetic Kitchen {index}",
+                "cuisine": "Cafe",
+                "city": "Test City",
+                "latitude": "12.000000",
+                "longitude": "77.000000",
+                "rating": "4.5",
+                "is_open": True,
+                "price_band": "moderate",
+                "open_hours": "10:00-22:00",
+                "available_dish_count": 8,
+                "min_available_price": "120.00",
+                "distance_km": None,
+                "estimated_delivery_minutes": 25,
+            }
+            for index in range(1, 41)
+        ]
+        mcp = SimpleNamespace(
+            discover_tools=AsyncMock(return_value=[SimpleNamespace(name="search_restaurants")]),
+            call_tool=AsyncMock(return_value=restaurants),
+        )
+
+        result, gemini, _mcp = self.run_mocked(
+            [
+                interaction(calls=[call("search_restaurants", {}, "search-call")]),
+                interaction(output="I found several kitchens for you."),
+            ],
+            mcp=mcp,
+        )
+
+        self.assertEqual(result, "I found several kitchens for you.")
+        function_result = gemini.interactions.create.call_args_list[1].kwargs["input"][0]
+        self.assertNotIn("is_error", function_result)
+        payload = json.loads(function_result["result"][0]["text"])
+        self.assertEqual(len(payload), 40)
+        self.assertEqual(payload[0]["name"], "Synthetic Kitchen 1")
+
+    def test_catalog_result_budget_does_not_skip_sensitive_data_validation(self):
+        restaurants = [
+            {"id": index, "name": f"Synthetic Kitchen {index}"}
+            for index in range(40)
+        ]
+        restaurants[-1]["description"] = "sk-" + "a" * 24
+        mcp = SimpleNamespace(
+            discover_tools=AsyncMock(return_value=[SimpleNamespace(name="search_restaurants")]),
+            call_tool=AsyncMock(return_value=restaurants),
+        )
+
+        _result, gemini, _mcp = self.run_mocked(
+            [
+                interaction(calls=[call("search_restaurants", {}, "search-call")]),
+                interaction(output="I could not safely read that result."),
+            ],
+            mcp=mcp,
+        )
+
+        function_result = gemini.interactions.create.call_args_list[1].kwargs["input"][0]
+        self.assertIs(function_result["is_error"], True)
+        self.assertNotIn("sk-", function_result["result"][0]["text"])
 
     def test_untrusted_tool_result_credentials_are_withheld_before_gemini(self):
         secret = "eyJhbGciOiJIUzI1NiJ9.eyJ1c2VyX2lkIjoxfQ.signature_payload_value"
