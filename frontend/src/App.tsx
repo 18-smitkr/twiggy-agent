@@ -19,6 +19,7 @@ import { postConversationMessageStream } from './conversationStream'
 import { markProgressUncertain, mergeProgressEvent, type ToolProgress } from './sseProgress.js'
 import { orderOutcomeText, shouldShowDeliveryEta, shouldShowDeliveryTimeline } from './orderPresentation.js'
 import { DELIVERY_ADDRESS_REQUIRED_MESSAGE, isDeliveryAddressMissing, isMissingDeliveryAddressNotice } from './deliveryAddress.js'
+import { CancellationPreviewModal } from './CancellationPreviewModal.js'
 
 const money = (v?: string | null) => v == null ? '—' : `₹${Number(v).toLocaleString('en-IN', { minimumFractionDigits: 0, maximumFractionDigits: 2 })}`
 const errorText = (e: unknown) => e instanceof Error ? e.message : 'Something went wrong. Please try again.'
@@ -499,37 +500,6 @@ function CheckoutModal({ preview, conversationId, onClose, onSuccess, onError, s
 
   const p = preview.order_preview
   return <div className="modal-overlay"><div className="checkout-modal" role="dialog" aria-modal="true" aria-labelledby="checkout-title"><header className="modal-header"><div><span className="eyebrow">ONE LAST LOOK</span><h2 id="checkout-title">Your order preview</h2></div><button className="icon-btn" onClick={onClose} aria-label="Close preview" disabled={busy}><X /></button></header><div className="preview-ribbon"><CheckCircle2 size={16} /> Details calculated by Twiggy</div>{p.restaurant?.name && <div className="preview-restaurant"><ChefHat size={17} /><strong>{p.restaurant.name}</strong></div>}<div className="preview-lines">{p.items?.map((item, i) => <div key={i}><span>{item.quantity} × {item.dish_name || item.name || 'Dish'}</span><strong>{money(item.line_total || item.unit_price || item.price)}</strong></div>)}</div><div className="preview-totals"><div><span>Subtotal</span><strong>{money(p.subtotal)}</strong></div><div><span>Delivery</span><strong>{money(p.delivery_fee)}</strong></div><div className="grand-total"><span>Total</span><strong>{money(p.total)}</strong></div></div><div className="preview-delivery"><MapPin size={16} /><div><strong>Delivering to</strong><span>{p.delivery_address || 'Address on your profile'}</span></div>{p.estimated_delivery_minutes && <em>{p.estimated_delivery_minutes} min</em>}</div>{highValue && !approvalRecorded && <label className="approval-check"><input type="checkbox" checked={approved} onChange={e => setApproved(e.target.checked)} /><span><strong>Approve this high-value order</strong><small>Please review the total carefully before proceeding.</small></span></label>}{(!highValue || approvalRecorded) && <label className="approval-check final-check"><input type="checkbox" checked={confirmed} onChange={e => setConfirmed(e.target.checked)} /><span><strong>I confirm this order</strong><small>This submits the order to the restaurant.</small></span></label>}{error && <p className="form-error" role="alert">{error}</p>}{expired && <p className="form-error" role="alert">This order preview has expired. Refresh it before continuing.</p>}{(mustRefresh || expired) && <button className="soft-btn refresh-preview" onClick={() => void refreshPreview()} disabled={busy || refreshing}>{refreshing ? 'Refreshing preview…' : 'Refresh order preview'}</button>}<div className="checkout-actions"><button className="soft-btn" onClick={onClose} disabled={busy}>Keep browsing</button><button className="primary-btn" onClick={() => void execute()} disabled={busy || mustRefresh || expired || !conversationId || !approved || ((highValue && !approvalRecorded) ? false : !confirmed)}>{busy ? (highValue && !approvalRecorded ? 'Saving approval…' : 'Confirming…') : highValue && !approvalRecorded ? 'Approve high-value order' : 'Confirm order'}{!busy && <ArrowRight size={16} />}</button></div><p className="preview-expiry">{expired ? 'Preview expired' : `Preview expires ${new Date(preview.expires_at).toLocaleTimeString([], { hour: 'numeric', minute: '2-digit' })}`}</p></div></div>
-}
-
-function CancellationPreviewModal({ preview, conversationId, onClose, onSuccess, onError }: { preview: CancellationPreview; conversationId: number | null; onClose: () => void; onSuccess: (order: Order) => void | Promise<void>; onError: (message: string) => void }) {
-  const [confirmed, setConfirmed] = useState(false)
-  const [busy, setBusy] = useState(false)
-  const [error, setError] = useState('')
-  const [now, setNow] = useState(() => Date.now())
-  const requestInFlight = useRef(false)
-  useEffect(() => { const timer = window.setInterval(() => setNow(Date.now()), 1000); return () => window.clearInterval(timer) }, [])
-  const expired = previewIsExpired(preview.expires_at, now)
-
-  async function confirmCancellation() {
-    if (!confirmed || !conversationId || busy || expired || !claimRequest(requestInFlight)) return
-    setBusy(true)
-    setError('')
-    try {
-      const response = await post<{order: Order}>(`/conversations/${conversationId}/pending-actions/${preview.pending_action_id}/confirm-via-mcp/`)
-      if (response.order?.status !== 'CANCELLED') throw new Error('The order was not cancelled. Refresh your orders to check its status.')
-      await onSuccess(response.order)
-    } catch (e) {
-      const message = errorText(e)
-      setError(message)
-      onError(`${message} The order was not confirmed as cancelled.`)
-    } finally {
-      releaseRequest(requestInFlight)
-      setBusy(false)
-    }
-  }
-
-  const order = preview.order
-  return <div className="modal-overlay"><div className="checkout-modal" role="dialog" aria-modal="true" aria-labelledby="cancellation-preview-title"><header className="modal-header"><div><span className="eyebrow">CHANGE OF PLANS?</span><h2 id="cancellation-preview-title">Cancellation preview</h2></div><button className="icon-btn" onClick={onClose} aria-label="Close cancellation preview" disabled={busy}><X /></button></header><div className="preview-ribbon"><CheckCircle2 size={16} /> Review before confirming</div><div className="preview-restaurant"><ChefHat size={17} /><strong>{order.restaurant_name}</strong></div><div className="preview-lines"><div><span>Order #{order.id}</span><strong>{order.status.replaceAll('_', ' ')}</strong></div><div><span>Order total</span><strong>{money(order.total)}</strong></div></div><p>This preview does not cancel your order. Confirm below only if you want to cancel it.</p><label className="approval-check final-check"><input type="checkbox" checked={confirmed} onChange={event => setConfirmed(event.target.checked)} /><span><strong>I confirm that I want to cancel this order</strong><small>This is a separate final confirmation.</small></span></label>{error && <p className="form-error" role="alert">{error}</p>}{expired && <p className="form-error" role="alert">This cancellation preview has expired. Ask Genie for a fresh preview.</p>}<div className="checkout-actions"><button className="soft-btn" onClick={onClose} disabled={busy}>Keep my order</button><button className="danger-btn" onClick={() => void confirmCancellation()} disabled={busy || expired || !confirmed || !conversationId}>{busy ? 'Confirming…' : 'Confirm cancellation'}</button></div><p className="preview-expiry">{expired ? 'Preview expired' : `Preview expires ${new Date(preview.expires_at).toLocaleTimeString([], { hour: 'numeric', minute: '2-digit' })}`}</p></div></div>
 }
 
 function OrderOutcomeModal({ kind, order, onClose }: { kind: 'placed' | 'cancelled'; order: Order; onClose: () => void }) {

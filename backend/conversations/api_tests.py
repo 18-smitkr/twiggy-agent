@@ -805,6 +805,49 @@ def test_streaming_order_preview_reports_real_service_progress_and_keeps_confirm
 
 
 @pytest.mark.django_db(transaction=True)
+def test_streaming_cancellation_preview_keeps_pending_action_in_complete_event():
+    user = make_user("stream-cancel-preview")
+    conversation = Conversation.objects.create(user=user, title="Streaming cancellation")
+    restaurant = Restaurant.objects.create(name="Chaat Hub 1", city="Bengaluru", is_open=True)
+    order = Order.objects.create(
+        pk=3,
+        user=user,
+        restaurant=restaurant,
+        status=Order.Status.ACCEPTED,
+        subtotal=Decimal("75.00"),
+        delivery_fee=Decimal("10.00"),
+        total=Decimal("85.00"),
+        delivery_address=user.address,
+    )
+    client, _token = authenticated_client(user)
+    with patch("conversations.views.run_agent", new=AsyncMock()) as agent:
+        response = client.post(
+            f"/api/conversations/{conversation.pk}/messages/stream/",
+            {
+                "content": "Generate a cancellation preview for order #3 from Chaat Hub 1.",
+                "request_id": str(uuid4()),
+            },
+            format="json",
+        )
+        stream = read_stream(response)
+
+    complete_frame = next(frame for frame in stream.split("\n\n") if frame.startswith("event: complete"))
+    complete_data = next(line[6:] for line in complete_frame.splitlines() if line.startswith("data: "))
+    payload = json.loads(complete_data)
+    preview = payload["cancellation_preview"]
+    action = PendingAction.objects.get(pk=preview["pending_action_id"])
+
+    assert response.status_code == 200
+    assert "Checking cancellation" in stream
+    assert preview["order"]["id"] == order.pk
+    assert preview["order"]["status"] == Order.Status.ACCEPTED
+    assert action.action_type == PendingAction.ActionType.ORDER_CANCELLATION
+    assert action.status == PendingAction.Status.AWAITING_CONFIRMATION
+    assert Order.objects.get(pk=order.pk).status == Order.Status.ACCEPTED
+    agent.assert_not_awaited()
+
+
+@pytest.mark.django_db(transaction=True)
 def test_streaming_provider_failure_returns_sanitized_error_and_keeps_user_message():
     user = make_user("stream-failure")
     conversation = Conversation.objects.create(user=user, title="Streaming chat")
