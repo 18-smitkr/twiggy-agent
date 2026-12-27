@@ -5,7 +5,7 @@ import { useQuery, useQueryClient } from '@tanstack/react-query'
 import { useGSAP } from '@gsap/react'
 import gsap from 'gsap'
 import { ArrowLeft, ArrowRight, Check, CheckCircle2, ChefHat, ChevronDown, CircleHelp, Clock3, Compass, LogOut, MapPin, Menu, MessageCircle, Minus, Plus, Send, Settings2, ShoppingBag, Sparkles, UtensilsCrossed, X } from 'lucide-react'
-import { API_BASE, api, post, patch, del, refreshAccess, tokens, type Cart, type Conversation, type Dish, type Message, type Order, type Preview, type Profile, type Restaurant } from './api'
+import { API_BASE, api, post, patch, del, refreshAccess, tokens, type CancellationPreview, type Cart, type Conversation, type Dish, type Message, type Order, type Preview, type Profile, type Restaurant } from './api'
 import { SafeMarkdown } from './SafeMarkdown'
 import { cartReviewState } from './cartReview.js'
 import { checkoutAction, claimRequest, previewIsExpired, releaseRequest, requestHighValueApproval } from './checkoutFlow.js'
@@ -71,6 +71,7 @@ function Workspace({ onLogout, mobileMenu, setMobileMenu }: { onLogout: () => vo
   const [section, setSection] = useState<'genie' | 'discover' | 'orders' | 'profile'>('genie')
   const [conversationId, setConversationId] = useState<number | null>(null)
   const [preview, setPreview] = useState<Preview | null>(null)
+  const [cancellationPreview, setCancellationPreview] = useState<CancellationPreview | null>(null)
   const [orderOutcome, setOrderOutcome] = useState<{ kind: 'placed' | 'cancelled'; order: Order } | null>(null)
   const [notice, setNotice] = useState('')
   const [cartOpen, setCartOpen] = useState(false)
@@ -167,7 +168,7 @@ function Workspace({ onLogout, mobileMenu, setMobileMenu }: { onLogout: () => vo
   useGSAP(() => { const main = page.current?.querySelector<HTMLElement>('.workspace-main'); if (!main) return; const reduced = window.matchMedia('(prefers-reduced-motion: reduce)').matches; gsap.fromTo(main, { opacity: reduced ? 1 : 0, y: reduced ? 0 : 12 }, { opacity: 1, y: 0, duration: reduced ? 0 : 0.5, ease: 'power2.out' }) }, { scope: page, dependencies: [section], revertOnUpdate: true })
   useGSAP(() => { if (!sidebar.current || window.innerWidth > 700) return; gsap.to(sidebar.current, { x: mobileMenu ? 0 : -sidebar.current.offsetWidth - 8, duration: window.matchMedia('(prefers-reduced-motion: reduce)').matches ? 0 : 0.23, ease: 'power2.out' }) }, { scope: page, dependencies: [mobileMenu], revertOnUpdate: true })
   const newConversation = async () => {
-    try { const c = await post<Conversation>('/conversations/', { title: 'A new craving' }); setConversationId(c.id); setSection('genie'); setPreview(null); qc.invalidateQueries({ queryKey: queryKeys.conversations }) } catch (e) { setNotice(errorText(e)) }
+    try { const c = await post<Conversation>('/conversations/', { title: 'A new craving' }); setConversationId(c.id); setSection('genie'); setPreview(null); setCancellationPreview(null); qc.invalidateQueries({ queryKey: queryKeys.conversations }) } catch (e) { setNotice(errorText(e)) }
   }
   const startCheckout = async () => {
     setCartOpen(false)
@@ -188,14 +189,14 @@ function Workspace({ onLogout, mobileMenu, setMobileMenu }: { onLogout: () => vo
       if (isMissingDeliveryAddressNotice(message)) setSection('profile')
     }
   }
-  const selectConversation = (c: Conversation) => { setConversationId(c.id); setSection('genie'); setPreview(null); setMobileMenu(false) }
-  const nav = (s: typeof section) => { setSection(s); setMobileMenu(false); if (s !== 'genie') setPreview(null) }
+  const selectConversation = (c: Conversation) => { setConversationId(c.id); setSection('genie'); setPreview(null); setCancellationPreview(null); setMobileMenu(false) }
+  const nav = (s: typeof section) => { setSection(s); setMobileMenu(false); if (s !== 'genie') { setPreview(null); setCancellationPreview(null) } }
   const activeConversation = conversations.data?.find(c => c.id === conversationId)
   return <div ref={page} className="workspace">
     {mobileMenu && <button className="mobile-scrim" aria-label="Close navigation" onClick={() => setMobileMenu(false)} />}
     <aside ref={sidebar} className={`sidebar ${mobileMenu ? 'sidebar-open' : ''}`}><Link to="/" className="brand"><span className="brand-mark"><Sparkles size={19} /></span><span>twiggy<span className="brand-light"> genie</span></span></Link><button className="new-chat" onClick={newConversation}><Plus size={17} /> New conversation <span>⌘ K</span></button><div className="side-label">YOUR SPACE</div><nav className="main-nav"><button className={section === 'discover' ? 'selected' : ''} onClick={() => nav('discover')}><Compass size={18} /> Discover <span className="nav-dot" /></button><button className={section === 'genie' ? 'selected' : ''} onClick={() => nav('genie')}><MessageCircle size={18} /> Genie chat</button><button className={section === 'orders' ? 'selected' : ''} onClick={() => nav('orders')}><ShoppingBag size={18} /> My orders</button></nav><div className="side-label history-label">RECENT CONVERSATIONS <button aria-label="New conversation" onClick={newConversation}><Plus size={14} /></button></div><div className="history-list">{conversations.data?.slice(0, 8).map(c => <button key={c.id} title={c.title} className={`history-item ${c.id === conversationId ? 'history-active' : ''}`} onClick={() => selectConversation(c)}><span className="history-icon">↗</span>{c.title}</button>)}{conversations.isLoading && <span className="muted tiny">Loading conversations…</span>}{conversations.data?.length === 0 && <span className="muted tiny">Your conversations will appear here.</span>}</div><div className="sidebar-bottom"><button className="profile-button" onClick={() => nav('profile')}><div className="avatar">{profile.data?.first_name?.[0] || profile.data?.username?.[0] || 'G'}</div><div className="profile-mini"><strong>{profile.data?.first_name || profile.data?.username || 'Your profile'}</strong><span>{profile.data?.city || 'Add your city'}</span></div><Settings2 size={17} /></button><button className="logout-link" onClick={onLogout}><LogOut size={15} /> Sign out</button></div></aside>
     <main className="workspace-main"><header className="topbar"><button className="mobile-menu-btn icon-btn" aria-label="Open navigation" onClick={() => setMobileMenu(true)}><Menu size={20} /></button><div className="breadcrumb">{section === 'genie' ? <><span>Workspace</span><span className="crumb-slash">/</span><strong>{activeConversation?.title || 'Genie chat'}</strong></> : <strong>{section === 'discover' ? 'Discover' : section === 'orders' ? 'My orders' : 'Your profile'}</strong>}</div><button className="cart-shortcut" onClick={() => setCartOpen(true)}><ShoppingBag size={17} /><span>My bag</span><b>{cart.data?.total_item_count || 0}</b></button></header><div className="main-scroll">
-      {section === 'genie' && <ChatPage conversationId={conversationId} setConversationId={setConversationId} setPreview={setPreview} setNotice={setNotice} onOpenProfile={() => nav('profile')} onDiscover={() => setSection('discover')} liveOrderStatusNotices={liveOrderStatusNotices} />}
+      {section === 'genie' && <ChatPage conversationId={conversationId} setConversationId={setConversationId} setPreview={setPreview} setCancellationPreview={setCancellationPreview} setNotice={setNotice} onOpenProfile={() => nav('profile')} onDiscover={() => setSection('discover')} liveOrderStatusNotices={liveOrderStatusNotices} />}
       {section === 'discover' && <DiscoverPage onNotice={setNotice} profile={profile.data} profileLoading={profile.isLoading} profileError={profile.isError} onOpenProfile={() => nav('profile')} />}
       {section === 'orders' && <OrdersPage onNotice={setNotice} onCancellationStart={() => setOrderOutcome(null)} onCancellationSuccess={order => setOrderOutcome({ kind: 'cancelled', order })} />}
       {section === 'profile' && <ProfilePage />}
@@ -215,6 +216,12 @@ function Workspace({ onLogout, mobileMenu, setMobileMenu }: { onLogout: () => vo
         ...(conversationId ? [qc.invalidateQueries({ queryKey: messageQueryKey(conversationId), exact: true })] : []),
       ])
     }} onError={setNotice} />}
+    {cancellationPreview && <CancellationPreviewModal preview={cancellationPreview} conversationId={conversationId} onClose={() => setCancellationPreview(null)} onError={setNotice} onSuccess={async order => {
+      setCancellationPreview(null)
+      setOrderOutcome({ kind: 'cancelled', order })
+      await qc.invalidateQueries({ queryKey: queryKeys.orders })
+      if (conversationId) void qc.invalidateQueries({ queryKey: messageQueryKey(conversationId), exact: true })
+    }} />}
     {orderOutcome && <OrderOutcomeModal kind={orderOutcome.kind} order={orderOutcome.order} onClose={() => setOrderOutcome(null)} />}
     {notice && <div className="toast" role="status"><CircleHelp size={17} />{notice}<button onClick={() => setNotice('')} aria-label="Dismiss"><X size={16} /></button></div>}
   </div>
@@ -239,7 +246,7 @@ function ToolTrace({ events }: { events: ToolProgress[] }) {
   </div>
 }
 
-function ChatPage({ conversationId, setConversationId, setPreview, setNotice, onOpenProfile, onDiscover, liveOrderStatusNotices }: { conversationId: number | null; setConversationId: (id: number) => void; setPreview: (p: Preview) => void; setNotice: (s: string) => void; onOpenProfile: () => void; onDiscover: () => void; liveOrderStatusNotices: LiveOrderStatusNotice[] }) {
+function ChatPage({ conversationId, setConversationId, setPreview, setCancellationPreview, setNotice, onOpenProfile, onDiscover, liveOrderStatusNotices }: { conversationId: number | null; setConversationId: (id: number) => void; setPreview: (p: Preview) => void; setCancellationPreview: (p: CancellationPreview) => void; setNotice: (s: string) => void; onOpenProfile: () => void; onDiscover: () => void; liveOrderStatusNotices: LiveOrderStatusNotice[] }) {
   const [draft, setDraft] = useState('')
   const [busy, setBusy] = useState(false)
   const [sendingConversationId, setSendingConversationId] = useState<number | null>(null)
@@ -357,6 +364,7 @@ function ChatPage({ conversationId, setConversationId, setPreview, setNotice, on
       void queryClient.invalidateQueries({ queryKey: conversationKey, exact: true })
       void queryClient.invalidateQueries({ queryKey: queryKeys.cart })
       if (currentConversationId.current === id && response.pending_action_id && response.order_preview) setPreview({ pending_action_id: response.pending_action_id, status: response.status || 'AWAITING_CONFIRMATION', expires_at: response.expires_at || '', order_preview: response.order_preview })
+      if (currentConversationId.current === id && response.cancellation_preview) setCancellationPreview(response.cancellation_preview)
     } catch (e) {
       updateOptimisticMessages(current => markOptimisticUncertain(current, optimistic.message.id))
       setStreamActivity(current => current?.optimisticId === optimistic.message.id
@@ -491,6 +499,37 @@ function CheckoutModal({ preview, conversationId, onClose, onSuccess, onError, s
 
   const p = preview.order_preview
   return <div className="modal-overlay"><div className="checkout-modal" role="dialog" aria-modal="true" aria-labelledby="checkout-title"><header className="modal-header"><div><span className="eyebrow">ONE LAST LOOK</span><h2 id="checkout-title">Your order preview</h2></div><button className="icon-btn" onClick={onClose} aria-label="Close preview" disabled={busy}><X /></button></header><div className="preview-ribbon"><CheckCircle2 size={16} /> Details calculated by Twiggy</div>{p.restaurant?.name && <div className="preview-restaurant"><ChefHat size={17} /><strong>{p.restaurant.name}</strong></div>}<div className="preview-lines">{p.items?.map((item, i) => <div key={i}><span>{item.quantity} × {item.dish_name || item.name || 'Dish'}</span><strong>{money(item.line_total || item.unit_price || item.price)}</strong></div>)}</div><div className="preview-totals"><div><span>Subtotal</span><strong>{money(p.subtotal)}</strong></div><div><span>Delivery</span><strong>{money(p.delivery_fee)}</strong></div><div className="grand-total"><span>Total</span><strong>{money(p.total)}</strong></div></div><div className="preview-delivery"><MapPin size={16} /><div><strong>Delivering to</strong><span>{p.delivery_address || 'Address on your profile'}</span></div>{p.estimated_delivery_minutes && <em>{p.estimated_delivery_minutes} min</em>}</div>{highValue && !approvalRecorded && <label className="approval-check"><input type="checkbox" checked={approved} onChange={e => setApproved(e.target.checked)} /><span><strong>Approve this high-value order</strong><small>Please review the total carefully before proceeding.</small></span></label>}{(!highValue || approvalRecorded) && <label className="approval-check final-check"><input type="checkbox" checked={confirmed} onChange={e => setConfirmed(e.target.checked)} /><span><strong>I confirm this order</strong><small>This submits the order to the restaurant.</small></span></label>}{error && <p className="form-error" role="alert">{error}</p>}{expired && <p className="form-error" role="alert">This order preview has expired. Refresh it before continuing.</p>}{(mustRefresh || expired) && <button className="soft-btn refresh-preview" onClick={() => void refreshPreview()} disabled={busy || refreshing}>{refreshing ? 'Refreshing preview…' : 'Refresh order preview'}</button>}<div className="checkout-actions"><button className="soft-btn" onClick={onClose} disabled={busy}>Keep browsing</button><button className="primary-btn" onClick={() => void execute()} disabled={busy || mustRefresh || expired || !conversationId || !approved || ((highValue && !approvalRecorded) ? false : !confirmed)}>{busy ? (highValue && !approvalRecorded ? 'Saving approval…' : 'Confirming…') : highValue && !approvalRecorded ? 'Approve high-value order' : 'Confirm order'}{!busy && <ArrowRight size={16} />}</button></div><p className="preview-expiry">{expired ? 'Preview expired' : `Preview expires ${new Date(preview.expires_at).toLocaleTimeString([], { hour: 'numeric', minute: '2-digit' })}`}</p></div></div>
+}
+
+function CancellationPreviewModal({ preview, conversationId, onClose, onSuccess, onError }: { preview: CancellationPreview; conversationId: number | null; onClose: () => void; onSuccess: (order: Order) => void | Promise<void>; onError: (message: string) => void }) {
+  const [confirmed, setConfirmed] = useState(false)
+  const [busy, setBusy] = useState(false)
+  const [error, setError] = useState('')
+  const [now, setNow] = useState(() => Date.now())
+  const requestInFlight = useRef(false)
+  useEffect(() => { const timer = window.setInterval(() => setNow(Date.now()), 1000); return () => window.clearInterval(timer) }, [])
+  const expired = previewIsExpired(preview.expires_at, now)
+
+  async function confirmCancellation() {
+    if (!confirmed || !conversationId || busy || expired || !claimRequest(requestInFlight)) return
+    setBusy(true)
+    setError('')
+    try {
+      const response = await post<{order: Order}>(`/conversations/${conversationId}/pending-actions/${preview.pending_action_id}/confirm-via-mcp/`)
+      if (response.order?.status !== 'CANCELLED') throw new Error('The order was not cancelled. Refresh your orders to check its status.')
+      await onSuccess(response.order)
+    } catch (e) {
+      const message = errorText(e)
+      setError(message)
+      onError(`${message} The order was not confirmed as cancelled.`)
+    } finally {
+      releaseRequest(requestInFlight)
+      setBusy(false)
+    }
+  }
+
+  const order = preview.order
+  return <div className="modal-overlay"><div className="checkout-modal" role="dialog" aria-modal="true" aria-labelledby="cancellation-preview-title"><header className="modal-header"><div><span className="eyebrow">CHANGE OF PLANS?</span><h2 id="cancellation-preview-title">Cancellation preview</h2></div><button className="icon-btn" onClick={onClose} aria-label="Close cancellation preview" disabled={busy}><X /></button></header><div className="preview-ribbon"><CheckCircle2 size={16} /> Review before confirming</div><div className="preview-restaurant"><ChefHat size={17} /><strong>{order.restaurant_name}</strong></div><div className="preview-lines"><div><span>Order #{order.id}</span><strong>{order.status.replaceAll('_', ' ')}</strong></div><div><span>Order total</span><strong>{money(order.total)}</strong></div></div><p>This preview does not cancel your order. Confirm below only if you want to cancel it.</p><label className="approval-check final-check"><input type="checkbox" checked={confirmed} onChange={event => setConfirmed(event.target.checked)} /><span><strong>I confirm that I want to cancel this order</strong><small>This is a separate final confirmation.</small></span></label>{error && <p className="form-error" role="alert">{error}</p>}{expired && <p className="form-error" role="alert">This cancellation preview has expired. Ask Genie for a fresh preview.</p>}<div className="checkout-actions"><button className="soft-btn" onClick={onClose} disabled={busy}>Keep my order</button><button className="danger-btn" onClick={() => void confirmCancellation()} disabled={busy || expired || !confirmed || !conversationId}>{busy ? 'Confirming…' : 'Confirm cancellation'}</button></div><p className="preview-expiry">{expired ? 'Preview expired' : `Preview expires ${new Date(preview.expires_at).toLocaleTimeString([], { hour: 'numeric', minute: '2-digit' })}`}</p></div></div>
 }
 
 function OrderOutcomeModal({ kind, order, onClose }: { kind: 'placed' | 'cancelled'; order: Order; onClose: () => void }) {

@@ -91,6 +91,54 @@ _TRACKING_CONTEXT_ORDER_STATUSES = (
 )
 _MAX_TRACKING_CONTEXT_ORDERS = 20
 _STREAM_IDEMPOTENCY_LOCK = threading.Lock()
+_CANCELLATION_ELIGIBLE_STATUSES = (Order.Status.PLACED, Order.Status.ACCEPTED)
+_CANCELLATION_SELECTION_PROMPT_PREFIX = (
+    "Which eligible order would you like to prepare a cancellation preview for?"
+)
+_LEGACY_CANCELLATION_SELECTION_MARKERS = (
+    "haven't cancelled an order",
+    "cancellation preview",
+)
+
+
+def _is_cancellation_selection_reply(
+    message: str,
+    history: list[dict[str, str]],
+) -> bool:
+    if not re.fullmatch(
+        r"(?:order\s*(?:(?:number|no\.?)\s*)?#?\s*)?#?\s*\d+\.?",
+        message.strip(),
+        flags=re.IGNORECASE,
+    ):
+        return False
+    if not history or history[-1].get("role") != Message.Role.ASSISTANT:
+        return False
+    previous_assistant_text = history[-1].get("content", "").casefold()
+    return (
+        previous_assistant_text.startswith(_CANCELLATION_SELECTION_PROMPT_PREFIX.casefold())
+        or all(marker in previous_assistant_text for marker in _LEGACY_CANCELLATION_SELECTION_MARKERS)
+    )
+
+
+def _is_conversational_cancellation_request(
+    message: str,
+    history: list[dict[str, str]],
+) -> bool:
+    return bool(
+        re.search(r"\bcancel\b|\bcancellation\s+preview\b", message, re.IGNORECASE)
+        or _is_cancellation_selection_reply(message, history)
+    )
+
+
+def _requested_cancellation_order_id(message: str) -> int | None:
+    match = re.search(
+        r"\border(?:\s+(?:number|no\.?)\s*)?#?\s*(\d+)\b|#\s*(\d+)\b",
+        message,
+        re.IGNORECASE,
+    )
+    if match is None:
+        return None
+    return int(match.group(1) or match.group(2))
 
 
 def _unsafe_conversation_response() -> Response:
@@ -1037,6 +1085,7 @@ def _process_agent_message(
         record_progress(event)
         notify_progress(event)
 
+    cancellation_preview_data = None
     try:
         active_orders = list(
             Order.objects.filter(
@@ -1047,21 +1096,100 @@ def _process_agent_message(
             .values("id", "status")
             [:_MAX_TRACKING_CONTEXT_ORDERS]
         )
-        preference_memory = build_order_preference_memory(request.user.pk)
-        agent_result = async_to_sync(run_agent)(
-            content,
-            user_token=user_token,
-            history=history,
-            return_outcome=True,
-            profile_city=request.user.city or None,
-            delivery_coordinates_available=(
-                request.user.delivery_latitude is not None
-                and request.user.delivery_longitude is not None
-            ),
-            active_orders=active_orders,
-            preference_memory=preference_memory,
-            on_progress=capture_progress,
-        )
+        if _is_conversational_cancellation_request(content, history):
+            eligible_orders = list(
+                Order.objects.filter(
+                    user=request.user,
+                    status__in=_CANCELLATION_ELIGIBLE_STATUSES,
+                )
+                .select_related("restaurant")
+                .order_by("-created_at", "-id")[:_MAX_TRACKING_CONTEXT_ORDERS]
+            )
+            requested_order_id = _requested_cancellation_order_id(content)
+            latest_requested = re.search(
+                r"\b(?:latest|most recent|newest)\b",
+                content,
+                re.IGNORECASE,
+            ) is not None
+            target_order = None
+            if requested_order_id is not None:
+                target_order = next(
+                    (order for order in eligible_orders if order.pk == requested_order_id),
+                    None,
+                )
+            elif latest_requested or len(eligible_orders) == 1:
+                target_order = eligible_orders[0] if eligible_orders else None
+
+            if target_order is None and requested_order_id is not None:
+                assistant_content = (
+                    f"I couldn't prepare a cancellation preview for order #{requested_order_id}. "
+                    "It may no longer be eligible for cancellation, or it may not be in your orders."
+                )
+                agent_result = AgentOutcome(response=assistant_content, blocked_action=None)
+            elif target_order is None and not eligible_orders:
+                assistant_content = "You don't have an order that is currently eligible for cancellation."
+                agent_result = AgentOutcome(response=assistant_content, blocked_action=None)
+            elif target_order is None:
+                eligible_summary = ", ".join(
+                    f"#{order.pk} at {order.restaurant.name}" for order in eligible_orders
+                )
+                assistant_content = (
+                    f"{_CANCELLATION_SELECTION_PROMPT_PREFIX} {eligible_summary}."
+                )
+                agent_result = AgentOutcome(response=assistant_content, blocked_action=None)
+            else:
+                event = AgentProgressEvent("cancel_order", "Checking cancellation", "started")
+                record_progress(event)
+                notify_progress(event)
+                try:
+                    pending_action = create_order_cancellation_pending_action(
+                        request.user,
+                        conversation,
+                        target_order,
+                    )
+                except PendingActionError:
+                    event = AgentProgressEvent("cancel_order", "Checking cancellation", "failed")
+                    record_progress(event)
+                    notify_progress(event)
+                    assistant_content = (
+                        f"Order #{target_order.pk} is no longer eligible for cancellation."
+                    )
+                    agent_result = AgentOutcome(response=assistant_content, blocked_action=None)
+                else:
+                    event = AgentProgressEvent("cancel_order", "Checking cancellation", "completed")
+                    record_progress(event)
+                    notify_progress(event)
+                    cancellation_preview_data = {
+                        "cancellation_preview": {
+                            "pending_action_id": pending_action.pk,
+                            "status": pending_action.status,
+                            "expires_at": pending_action.expires_at,
+                            "order": OrderSerializer(pending_action.target_order).data,
+                        }
+                    }
+                    assistant_content = (
+                        f"Cancellation preview for order #{target_order.pk} at "
+                        f"{target_order.restaurant.name}, currently "
+                        f"{target_order.get_status_display().lower()}. "
+                        "Review it and confirm only if you want to cancel the order."
+                    )
+                    agent_result = AgentOutcome(response=assistant_content, blocked_action=None)
+        else:
+            preference_memory = build_order_preference_memory(request.user.pk)
+            agent_result = async_to_sync(run_agent)(
+                content,
+                user_token=user_token,
+                history=history,
+                return_outcome=True,
+                profile_city=request.user.city or None,
+                delivery_coordinates_available=(
+                    request.user.delivery_latitude is not None
+                    and request.user.delivery_longitude is not None
+                ),
+                active_orders=active_orders,
+                preference_memory=preference_memory,
+                on_progress=capture_progress,
+            )
     except Exception as exc:
         stage = getattr(exc, "stage", "agent_orchestration")
         category = getattr(exc, "category", "agent_failure")
@@ -1092,7 +1220,7 @@ def _process_agent_message(
                 provider_code=getattr(exc, "provider_code", None),
             )
 
-    preview_data = None
+    preview_data = cancellation_preview_data
     if isinstance(agent_result, AgentOutcome):
         if agent_result.blocked_action == "preview_order":
             record_progress(

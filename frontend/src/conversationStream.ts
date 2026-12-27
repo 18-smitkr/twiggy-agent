@@ -1,6 +1,6 @@
 import { API_BASE, refreshAccess, tokens } from './api'
 import { consumeSseEvents, normalizeProgress, type ToolProgress } from './sseProgress.js'
-import type { Message, Preview } from './api'
+import type { CancellationPreview, Message, Preview } from './api'
 
 export type StreamedMessageResponse = {
   user_message: Message
@@ -9,6 +9,7 @@ export type StreamedMessageResponse = {
   order_preview?: Preview['order_preview']
   status?: string
   expires_at?: string
+  cancellation_preview?: CancellationPreview
 }
 
 export async function postConversationMessageStream(

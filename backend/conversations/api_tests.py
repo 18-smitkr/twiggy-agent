@@ -1435,6 +1435,118 @@ def test_blocked_place_or_cancel_proposal_stays_unexecuted(blocked_action):
 
 
 @pytest.mark.django_db
+@pytest.mark.parametrize(
+    "content,prior_assistant",
+    [
+        ("Cancel my latest order.", None),
+        (
+            "Order #3.",
+            "I haven't cancelled an order. Select one of your eligible orders and request a cancellation preview, then confirm that preview explicitly.",
+        ),
+        ("Generate a cancellation preview for order #3 from Chaat Hub 1.", None),
+    ],
+)
+def test_conversational_cancellation_prompts_create_owned_preview_without_cancelling(
+    content,
+    prior_assistant,
+):
+    user = make_user(f"chat-cancel-preview-{uuid4().hex[:8]}")
+    conversation = Conversation.objects.create(user=user, title="Chat cancellation")
+    restaurant = Restaurant.objects.create(name="Chaat Hub 1", city="Bengaluru", is_open=True)
+    order = Order.objects.create(
+        pk=3,
+        user=user,
+        restaurant=restaurant,
+        status=Order.Status.ACCEPTED,
+        subtotal=Decimal("75.00"),
+        delivery_fee=Decimal("10.00"),
+        total=Decimal("85.00"),
+        delivery_address=user.address,
+    )
+    if prior_assistant is not None:
+        Message.objects.create(
+            conversation=conversation,
+            role=Message.Role.ASSISTANT,
+            content=prior_assistant,
+        )
+    client, _token = authenticated_client(user)
+    with patch("conversations.views.run_agent", new=AsyncMock()) as agent:
+        response = client.post(
+            f"/api/conversations/{conversation.pk}/messages/",
+            {"content": content},
+            format="json",
+        )
+
+    assert response.status_code == 201
+    preview = response.data["cancellation_preview"]
+    assert preview["order"]["id"] == order.pk
+    assert preview["order"]["status"] == Order.Status.ACCEPTED
+    action = PendingAction.objects.get(pk=preview["pending_action_id"])
+    assert action.action_type == PendingAction.ActionType.ORDER_CANCELLATION
+    assert action.status == PendingAction.Status.AWAITING_CONFIRMATION
+    assert action.user_id == user.pk
+    assert action.target_order_id == order.pk
+    assert "cancellation preview" in response.data["assistant_message"]["content"].lower()
+    order.refresh_from_db()
+    assert order.status == Order.Status.ACCEPTED
+    assert Order.objects.filter(user=user).count() == 1
+    agent.assert_not_awaited()
+
+
+@pytest.mark.django_db
+def test_conversational_cancellation_clarifies_ambiguity_without_leaking_foreign_orders():
+    user = make_user("chat-cancel-ambiguous-owner")
+    other_user = make_user("chat-cancel-ambiguous-other")
+    conversation = Conversation.objects.create(user=user, title="Chat cancellation")
+    owner_restaurant = Restaurant.objects.create(
+        name="Owner Kitchen", city="Bengaluru", is_open=True
+    )
+    other_restaurant = Restaurant.objects.create(
+        name="Private Kitchen", city="Bengaluru", is_open=True
+    )
+    first = Order.objects.create(
+        pk=3,
+        user=user,
+        restaurant=owner_restaurant,
+        status=Order.Status.PLACED,
+        subtotal=Decimal("50.00"),
+        delivery_fee=Decimal("10.00"),
+        total=Decimal("60.00"),
+    )
+    second = Order.objects.create(
+        user=user,
+        restaurant=owner_restaurant,
+        status=Order.Status.ACCEPTED,
+        subtotal=Decimal("75.00"),
+        delivery_fee=Decimal("10.00"),
+        total=Decimal("85.00"),
+    )
+    Order.objects.create(
+        user=other_user,
+        restaurant=other_restaurant,
+        status=Order.Status.ACCEPTED,
+        subtotal=Decimal("90.00"),
+        delivery_fee=Decimal("10.00"),
+        total=Decimal("100.00"),
+    )
+    client, _token = authenticated_client(user)
+
+    response = client.post(
+        f"/api/conversations/{conversation.pk}/messages/",
+        {"content": "Cancel my order."},
+        format="json",
+    )
+
+    assert response.status_code == 201
+    assert "Which eligible order" in response.data["assistant_message"]["content"]
+    assert f"#{first.pk}" in response.data["assistant_message"]["content"]
+    assert f"#{second.pk}" in response.data["assistant_message"]["content"]
+    assert "Private Kitchen" not in response.data["assistant_message"]["content"]
+    assert "cancellation_preview" not in response.data
+    assert PendingAction.objects.filter(user=user).count() == 0
+
+
+@pytest.mark.django_db
 def test_sensitive_validation_still_blocks_unsafe_structured_agent_response():
     user = make_user("unsafe-structured-response")
     conversation = Conversation.objects.create(user=user, title="Chat")
@@ -2938,8 +3050,17 @@ def test_application_cancellation_runs_through_real_mcp_asgi_to_django_execution
 
     user = make_user("real-mcp-cancel-e2e")
     conversation = Conversation.objects.create(user=user, title="Real cancellation transport")
-    order = make_api_order(user, Order.Status.ACCEPTED)
-    action = create_order_cancellation_pending_action(user, conversation, order)
+    restaurant = Restaurant.objects.create(name="Chaat Hub 1", city="Bengaluru", is_open=True)
+    order = Order.objects.create(
+        pk=3,
+        user=user,
+        restaurant=restaurant,
+        status=Order.Status.ACCEPTED,
+        subtotal=Decimal("75.00"),
+        delivery_fee=Decimal("10.00"),
+        total=Decimal("85.00"),
+        delivery_address=user.address,
+    )
     application_client, application_token = authenticated_client(user)
     parent_expiry = AccessToken(application_token)["exp"]
     delegated = AccessToken.for_user(user)
@@ -2983,6 +3104,19 @@ def test_application_cancellation_runs_through_real_mcp_asgi_to_django_execution
             raise
 
     monkeypatch.setattr(MCPClient, "call_tool", capture_call_error)
+
+    preview_response = application_client.post(
+        f"/api/conversations/{conversation.pk}/messages/",
+        {"content": "Generate a cancellation preview for order #3 from Chaat Hub 1."},
+        format="json",
+    )
+    assert preview_response.status_code == 201
+    preview = preview_response.data["cancellation_preview"]
+    assert preview["order"]["id"] == order.pk
+    assert preview["order"]["status"] == Order.Status.ACCEPTED
+    action = PendingAction.objects.get(pk=preview["pending_action_id"])
+    assert action.status == PendingAction.Status.AWAITING_CONFIRMATION
+    assert Order.objects.get(pk=order.pk).status == Order.Status.ACCEPTED
 
     response = application_client.post(via_mcp_url(conversation, action), {}, format="json")
 
