@@ -28,6 +28,13 @@ services:
       DB_HOST: "${DB_HOST:?Set the persistent PostgreSQL host}"
       DB_PORT: "${DB_PORT:?Set the PostgreSQL port}"
       DB_SSLMODE: "${DB_SSLMODE:-require}"
+      MODEL_PROVIDER: "${MODEL_PROVIDER:-gemini}"
+      GEMINI_API_KEY: "${GEMINI_API_KEY:-}"
+      GEMINI_MODEL: "${GEMINI_MODEL:-gemini-3.5-flash-lite}"
+      GEMINI_TIMEOUT_SECONDS: "${GEMINI_TIMEOUT_SECONDS:-90}"
+      OPENAI_API_KEY: "${OPENAI_API_KEY:-}"
+      OPENAI_MODEL: "${OPENAI_MODEL:-}"
+      OPENAI_TIMEOUT_SECONDS: "${OPENAI_TIMEOUT_SECONDS:-30}"
       MCP_SERVER_URL: http://mcp:8001/mcp
       LOCAL_EVALUATION_APP_CREDENTIALS_ENABLED: "false"
     volumes:

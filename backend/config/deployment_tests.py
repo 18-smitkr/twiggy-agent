@@ -146,6 +146,41 @@ def test_chat_progress_stream_is_not_buffered_by_nginx() -> None:
     assert "proxy_cache off;" in location
 
 
+def test_production_compose_forwards_provider_settings_only_to_django() -> None:
+    compose_path = Path(__file__).resolve().parents[2] / "deploy" / "production" / "compose.yaml"
+    config = compose_path.read_text(encoding="utf-8")
+
+    service_blocks = {
+        name: re.search(
+            rf"(?ms)^  {re.escape(name)}:\n(?P<body>.*?)(?=^  [\w-]+:\n|^networks:\n|\Z)",
+            config,
+        ).group("body")
+        for name in ("django", "mcp", "order-simulator")
+    }
+    provider_variables = (
+        "MODEL_PROVIDER",
+        "GEMINI_API_KEY",
+        "GEMINI_MODEL",
+        "GEMINI_TIMEOUT_SECONDS",
+        "OPENAI_API_KEY",
+        "OPENAI_MODEL",
+        "OPENAI_TIMEOUT_SECONDS",
+    )
+
+    for variable in provider_variables:
+        assert f"{variable}:" in service_blocks["django"]
+        assert all(variable not in service_blocks[name] for name in ("mcp", "order-simulator"))
+
+
+def test_nginx_uses_current_http2_directive() -> None:
+    nginx_path = Path(__file__).resolve().parents[2] / "deploy" / "production" / "nginx.conf"
+    config = nginx_path.read_text(encoding="utf-8")
+
+    assert "listen 443 ssl;" in config
+    assert "http2 on;" in config
+    assert "listen 443 ssl http2;" not in config
+
+
 @pytest.mark.django_db
 def test_health_endpoints_are_generic_and_readiness_checks_database_and_migrations() -> None:
     client = Client()

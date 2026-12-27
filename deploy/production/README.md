@@ -58,14 +58,17 @@ local evaluation provisioning. The public `/api/eval/token/` contract remains
 available and retains its existing throttle; it is distinct from the
 local-only provisioning switch.
 
-The Compose file does not configure a Gemini or OpenAI API key. Runtime
-configuration currently defaults to Gemini and `gemini-3.5-flash-lite`; prior
-documentation named `gemini-helium`. The documentation now records the
-mismatch and aligns its default with the current setting. No live request was
-made, so model availability, inference correctness, latency, and cost remain
-unverified. Infrastructure health checks do not claim model readiness. Do not
-add provider credentials until the operator has separately verified and
-approved a provider/model configuration.
+Provider variables are forwarded only to Django. Set `MODEL_PROVIDER` to
+`gemini` or `openai`, and supply the selected provider's key through the
+deployment secret/configuration manager (`GEMINI_API_KEY` or
+`OPENAI_API_KEY`). Gemini defaults to `gemini-3.5-flash-lite`; OpenAI requires
+an explicit `OPENAI_MODEL`. The keys are not forwarded to MCP or the order
+simulator. Empty keys do not prevent health checks from starting, but chat
+requests fail with a sanitized `provider_configuration_failed` diagnostic.
+One bounded live Gemini smoke request succeeded in the isolated local stack;
+this does not establish general availability, inference accuracy, latency,
+token usage, or cost. OpenAI was not tested. Infrastructure health checks do
+not claim model readiness.
 
 The image installs the exact pins in `backend/requirements-production.lock`,
 which includes runtime dependencies for Django and the MCP process and omits
@@ -92,6 +95,45 @@ docker compose --env-file production.env -f compose.yaml run --rm django python 
 docker compose --env-file production.env -f compose.yaml up -d
 docker compose --env-file production.env -f compose.yaml ps
 ```
+
+## Official catalogue import
+
+The official catalogue is private and excluded from Git and the application
+image. Transfer it to the EC2 host over an approved secure channel; do not put
+it in the build context, image, or source repository. From this directory,
+point `OFFICIAL_DATASET_DIR` at the private directory containing the expected
+official files. Validate first; the dry run makes no database changes:
+
+```bash
+test -d "$OFFICIAL_DATASET_DIR"
+docker compose --env-file production.env -f compose.yaml run --rm \
+  -v "$OFFICIAL_DATASET_DIR:/app/dataset/official:ro" \
+  django python manage.py import_official_dataset --dry-run
+```
+
+Back up PostgreSQL and review the dry-run counts before the transactional
+upsert. This command does not delete unrelated catalogue rows:
+
+```bash
+docker compose --env-file production.env -f compose.yaml run --rm \
+  -v "$OFFICIAL_DATASET_DIR:/app/dataset/official:ro" \
+  django python manage.py import_official_dataset --apply
+```
+
+Run the 40-intent mocked evaluation only in its dedicated local evaluation
+database, never against the production database. The exact isolation settings
+and command are documented in `backend/evaluations/README.md`. Mocked results
+are not live-model accuracy results.
+
+## Public acceptance after startup
+
+After `docker compose ps` reports every service healthy, check the public
+HTTPS readiness endpoint and use an authenticated MCP client with a synthetic
+evaluation account to exercise all eight tools. Verify one synthetic order's
+status event through `/api/orders/events/`, its owner isolation, reconnection,
+and simulator progression. Finally, submit a chat recommendation request to
+verify actual G1 progress events; this requires the selected provider key to
+be configured. Do not use a real customer order for acceptance testing.
 
 The simulator is an independent Compose service using
 `python manage.py simulate_order_status --interval ...` and `restart:

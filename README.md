@@ -62,9 +62,10 @@ The local UI is served by Vite (normally `http://localhost:5173`); Django is
 normally `http://127.0.0.1:8000`. Set only local, synthetic configuration in
 ignored environment files. `backend/.env.example` has placeholders, not usable
 credentials. The current default provider setting is Gemini with model name
-`gemini-3.5-flash-lite`; no live provider request was made for this audit, and
-live availability, accuracy, latency, and cost remain unverified. Keep provider
-keys out of source files and reports.
+`gemini-3.5-flash-lite`; one bounded live Gemini smoke request succeeded in the
+isolated local stack. This does not establish general availability, accuracy,
+latency, token usage, or cost. Keep provider keys out of source files and
+reports.
 
 ## Docker setup
 
@@ -200,7 +201,7 @@ backend/MCP integration suites for multi-step order lifecycle coverage.
 | G2 delivered-order preference memory | Implemented | Owner-scoped, bounded, non-mutating preference tests. |
 | G3 order status notifications | Implemented | Authenticated SSE, simulator progression, reconnect IDs, local Nginx path, and synthetic My Orders updates verified. Cloud deployment remains unverified. |
 | Offline evaluation | Implemented | Mocked report only; 18 intents failed and 3 were unobservable in the recorded run. |
-| Live model evaluation | Unverified | No live model request or real-model accuracy/cost measurement. |
+| Live model evaluation | Unverified | One bounded Gemini smoke request succeeded; no accuracy, token-usage, or cost evaluation was performed. |
 | Local production Docker stack | Verified locally | Images, TLS PostgreSQL migrations, service health, Nginx, G1, G2, G3, and MCP were exercised with synthetic data. Cloud deployment remains unverified. |
 
 Manual SSE acceptance uses Uvicorn ASGI (`python -m uvicorn
@@ -212,12 +213,13 @@ and the verified commerce, cancellation, and automatic tracking flows.
 ## Local pre-release verification record
 
 The full backend application, MCP integration, evaluation, and dataset
-loader suite completed with **590 passed, 1 skipped, and 35 subtests passed**.
+loader suite completed with **593 passed, 1 skipped, and 35 subtests passed**.
 Whole-directory pytest discovery was not used because only
 the ignored scratch folders `backend/_pytest_tmp_m6` and
 `backend/_pytest_tmp_m65_verify` are inaccessible; the explicit module command
 above excludes those two paths. The single skipped case is the opt-in live
-model smoke test; no live provider request was made. Django `check` and
+model smoke test; one bounded Gemini smoke request was separately performed
+with one SDK attempt and a 15-second timeout. Django `check` and
 `makemigrations --check --dry-run` passed with no pending migrations. The full pending-action
 module was also run separately against isolated TLS PostgreSQL and completed
 with **133 passed**, including all 15 concurrency cases. The MCP server suite

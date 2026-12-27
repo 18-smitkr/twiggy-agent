@@ -8,6 +8,7 @@ from uuid import uuid4
 from unittest.mock import AsyncMock, Mock, patch
 
 import pytest
+from django.test import AsyncClient
 from asgiref.sync import sync_to_async
 from django.core.exceptions import ValidationError
 from django.contrib.auth import get_user_model
@@ -56,6 +57,13 @@ def authenticated_client(user):
 
 
 def read_stream(response):
+    if hasattr(response.streaming_content, "__aiter__"):
+        from asgiref.sync import async_to_sync
+
+        async def collect():
+            return b"".join([chunk async for chunk in response.streaming_content])
+
+        return async_to_sync(collect)().decode("utf-8")
     return b"".join(
         chunk if isinstance(chunk, bytes) else chunk.encode("utf-8")
         for chunk in response.streaming_content
@@ -1052,6 +1060,38 @@ def test_streaming_with_deterministic_provider_calls_real_local_mcp_asgi(monkeyp
     assert '"available_dish_count"' not in stream
     assert "event: complete" in stream
     assert provider.interactions.create.call_count == 2
+
+
+@pytest.mark.django_db(transaction=True)
+@pytest.mark.asyncio
+async def test_streaming_response_uses_async_iterator_under_asgi():
+    user = await sync_to_async(make_user)(f"stream-asgi-{uuid4().hex}")
+    conversation = await sync_to_async(Conversation.objects.create)(
+        user=user, title="ASGI stream iterator"
+    )
+    access = await sync_to_async(lambda: AccessToken.for_user(user))()
+    access["credential_purpose"] = "application"
+    client = AsyncClient()
+
+    with patch(
+        "conversations.views.run_agent",
+        new=AsyncMock(
+            return_value=AgentOutcome(response="Synthetic ASGI response", blocked_action=None)
+        ),
+    ):
+        response = await client.post(
+            f"/api/conversations/{conversation.pk}/messages/stream/",
+            data=json.dumps({"content": "Hello", "request_id": str(uuid4())}),
+            content_type="application/json",
+            headers={"Authorization": f"Bearer {str(access)}"},
+        )
+        assert response.status_code == 200
+        assert hasattr(response.streaming_content, "__aiter__")
+        chunks = [chunk async for chunk in response.streaming_content]
+
+    stream = b"".join(chunks).decode("utf-8")
+    assert "event: complete" in stream
+    assert "Synthetic ASGI response" in stream
 
 
 @pytest.mark.django_db

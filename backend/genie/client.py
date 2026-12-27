@@ -28,7 +28,13 @@ def get_client():
         from google.genai import types
     except ImportError as exc:
         raise GeminiConfigurationError("Gemini SDK is unavailable. Install backend requirements.") from exc
-    return genai.Client(api_key=key, http_options=types.HttpOptions(timeout=timeout_ms))
+    return genai.Client(
+        api_key=key,
+        http_options=types.HttpOptions(
+            timeout=timeout_ms,
+            retry_options=types.HttpRetryOptions(attempts=1),
+        ),
+    )
 
 @lru_cache(maxsize=1)
 def get_openai_client():

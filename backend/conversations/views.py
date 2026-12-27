@@ -1,3 +1,4 @@
+import asyncio
 import re
 import json
 import queue
@@ -1299,20 +1300,37 @@ class ConversationMessageStreamView(ConversationMessagesView):
         worker = threading.Thread(target=produce, daemon=True)
         worker.start()
 
-        def stream():
-            sequence = 0
-            yield ": connected\n\n"
-            while True:
-                event_name, payload = events.get()
-                if event_name == "end":
-                    break
-                if event_name == "progress":
-                    sequence += 1
-                    payload = {"sequence": sequence, **payload}
-                yield (
-                    f"event: {event_name}\n"
-                    f"data: {json.dumps(payload, ensure_ascii=False, separators=(',', ':'), default=str)}\n\n"
-                )
+        is_asgi_request = hasattr(request._request, "scope")
+
+        def format_event(event_name, payload, sequence):
+            if event_name == "progress":
+                sequence += 1
+                payload = {"sequence": sequence, **payload}
+            encoded = json.dumps(
+                payload, ensure_ascii=False, separators=(",", ":"), default=str
+            )
+            return f"event: {event_name}\n" f"data: {encoded}\n\n", sequence
+
+        if is_asgi_request:
+            async def stream():
+                sequence = 0
+                yield ": connected\n\n"
+                while True:
+                    event_name, payload = await asyncio.to_thread(events.get)
+                    if event_name == "end":
+                        break
+                    formatted, sequence = format_event(event_name, payload, sequence)
+                    yield formatted
+        else:
+            def stream():
+                sequence = 0
+                yield ": connected\n\n"
+                while True:
+                    event_name, payload = events.get()
+                    if event_name == "end":
+                        break
+                    formatted, sequence = format_event(event_name, payload, sequence)
+                    yield formatted
 
         return self._stream_response(stream(), correlation_id)
 

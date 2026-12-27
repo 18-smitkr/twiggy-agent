@@ -46,7 +46,7 @@ class GeminiClientTests(SimpleTestCase):
         self.assertIs(client, get_client())
         http_options = sdk.call_args.kwargs["http_options"]
         self.assertEqual(http_options.timeout, 12000)
-        self.assertIsNone(http_options.retry_options)
+        self.assertEqual(http_options.retry_options.attempts, 1)
 
     @override_settings(
         GEMINI_API_KEY="fake-key",
