@@ -79,7 +79,15 @@ class GenieAgentTests(SimpleTestCase):
         }]
         return gemini, mcp, declarations
 
-    def run_mocked(self, responses, *, message="Please help", mcp=None, declarations=None, **kwargs):
+    def run_mocked(
+        self,
+        responses,
+        *,
+        message="Please help",
+        mcp=None,
+        declarations=None,
+        **kwargs,
+    ):
         gemini, default_mcp, default_declarations = self.setup_mocks(responses)
         mcp = mcp or default_mcp
         if not hasattr(mcp, "get_delegated_token"):
@@ -231,6 +239,33 @@ class GenieAgentTests(SimpleTestCase):
         self.assertNotIn("private-jwt", repr(events))
         self.assertEqual(mcp.call_tool.await_count, 1)
 
+    def test_failed_cart_tool_is_marked_failed_not_completed(self):
+        events = []
+        mcp = SimpleNamespace(
+            get_delegated_token=AsyncMock(return_value="restricted-mcp-token"),
+            discover_tools=AsyncMock(return_value=[SimpleNamespace(name="add_to_cart")]),
+            call_tool=AsyncMock(side_effect=MCPClientError("synthetic private tool failure")),
+        )
+        result, _gemini, mcp = self.run_mocked(
+            [
+                interaction(calls=(call("add_to_cart", {"dish_id": "D-SYN-1", "quantity": 1}),)),
+                interaction(output="I couldn't update your cart. Please check it before trying again."),
+            ],
+            message="Add the synthetic dish",
+            mcp=mcp,
+            declarations=[{
+                "name": "add_to_cart",
+                "description": "Add a dish",
+                "parameters": {"type": "object", "properties": {}},
+            }],
+            on_progress=events.append,
+        )
+
+        self.assertEqual(result, "I couldn't update your cart. Please check it before trying again.")
+        cart_events = [event.status for event in events if event.action == "add_to_cart"]
+        self.assertEqual(cart_events, ["started", "failed"])
+        mcp.call_tool.assert_awaited_once()
+
     def test_progress_callback_failure_does_not_change_agent_result(self):
         def broken_progress(_event):
             raise RuntimeError("progress sink unavailable")
@@ -266,7 +301,29 @@ class GenieAgentTests(SimpleTestCase):
 
         self.assertEqual(
             outcome,
-            AgentOutcome(response="Order #6 is currently Preparing.", blocked_action=None),
+            AgentOutcome(response="Order #6 is being prepared.", blocked_action=None),
+        )
+        mcp.call_tool.assert_awaited_once_with(
+            tool_name="track_order",
+            arguments={"order_id": 6},
+            user_token="restricted-mcp-token",
+        )
+
+    def test_delivered_orders_are_still_checked_with_track_order(self):
+        mcp = SimpleNamespace(
+            get_delegated_token=AsyncMock(return_value="restricted-mcp-token"),
+            discover_tools=AsyncMock(return_value=[SimpleNamespace(name="track_order")]),
+            call_tool=AsyncMock(return_value={"id": 6, "status": "DELIVERED"}),
+        )
+        outcome, mcp, _provider = self.run_tracking_mocked(
+            "what is the status of my order?",
+            active_orders=[{"id": 6, "status": "DELIVERED"}],
+            mcp=mcp,
+        )
+
+        self.assertEqual(
+            outcome,
+            AgentOutcome(response="Order #6 is delivered.", blocked_action=None),
         )
         mcp.call_tool.assert_awaited_once_with(
             tool_name="track_order",
@@ -286,8 +343,8 @@ class GenieAgentTests(SimpleTestCase):
 
         self.assertEqual(
             outcome.response,
-            "Your active orders are #4 (PLACED), #5 (ACCEPTED), #6 (OUT_FOR_DELIVERY). "
-            "Which order would you like me to track?",
+            "I found a few orders: #4 is just placed, #5 is accepted, #6 is on its way. "
+            "Which one should I check?",
         )
         mcp.get_delegated_token.assert_not_awaited()
 
@@ -415,7 +472,7 @@ class GenieAgentTests(SimpleTestCase):
         cancel_mcp.call_tool.assert_not_awaited()
 
     def test_explicit_order_id_resolves_before_multiple_order_clarification(self):
-        for message in ("track order 6", "track order #6"):
+        for message in ("track order 6", "track order #6", "Has my order #6 been delivered?"):
             with self.subTest(message=message):
                 mcp = SimpleNamespace(
                     get_delegated_token=AsyncMock(return_value="restricted-mcp-token"),
@@ -434,13 +491,55 @@ class GenieAgentTests(SimpleTestCase):
 
                 self.assertEqual(
                     outcome,
-                    AgentOutcome(response="Order #6 is currently Out For Delivery.", blocked_action=None),
+                    AgentOutcome(response="Order #6 is on its way.", blocked_action=None),
                 )
                 mcp.call_tool.assert_awaited_once_with(
                     tool_name="track_order",
                     arguments={"order_id": 6},
                     user_token="restricted-mcp-token",
                 )
+
+    def test_unqualified_current_status_question_uses_owned_order_context(self):
+        mcp = SimpleNamespace(
+            get_delegated_token=AsyncMock(return_value="restricted-mcp-token"),
+            discover_tools=AsyncMock(return_value=[SimpleNamespace(name="track_order")]),
+            call_tool=AsyncMock(return_value={"id": 6, "status": "OUT_FOR_DELIVERY"}),
+        )
+        outcome, mcp, _provider = self.run_tracking_mocked(
+            "What's the current status?",
+            active_orders=[{"id": 6, "status": "PREPARING"}],
+            mcp=mcp,
+        )
+
+        self.assertEqual(outcome, AgentOutcome(response="Order #6 is on its way.", blocked_action=None))
+        mcp.call_tool.assert_awaited_once_with(
+            tool_name="track_order",
+            arguments={"order_id": 6},
+            user_token="restricted-mcp-token",
+        )
+
+    def test_unqualified_status_question_with_multiple_orders_asks_which_one(self):
+        mcp = SimpleNamespace(
+            discover_tools=AsyncMock(return_value=[SimpleNamespace(name="track_order")]),
+            call_tool=AsyncMock(),
+        )
+        outcome, mcp, _provider = self.run_tracking_mocked(
+            "Any updates?",
+            active_orders=[
+                {"id": 4, "status": "PLACED"},
+                {"id": 5, "status": "ACCEPTED"},
+            ],
+            mcp=mcp,
+        )
+
+        self.assertEqual(
+            outcome,
+            AgentOutcome(
+                response="I found a few orders: #4 is just placed, #5 is accepted. Which one should I check?",
+                blocked_action=None,
+            ),
+        )
+        mcp.call_tool.assert_not_awaited()
 
     def test_provider_cannot_choose_among_multiple_orders_without_user_selection(self):
         mcp = SimpleNamespace(
@@ -463,15 +562,15 @@ class GenieAgentTests(SimpleTestCase):
             outcome,
             AgentOutcome(
                 response=(
-                    "Your active orders are #4 (PLACED), #5 (ACCEPTED), #6 (PREPARING). "
-                    "Which order would you like me to track?"
+                    "I found a few orders: #4 is just placed, #5 is accepted, #6 is being prepared. "
+                    "Which one should I check?"
                 ),
                 blocked_action=None,
             ),
         )
         mcp.call_tool.assert_not_awaited()
 
-    def test_explicit_unowned_order_id_is_not_disclosed_or_tracked(self):
+    def test_explicit_order_id_is_verified_by_owner_scoped_tracking_tool(self):
         outcome, mcp, _provider = self.run_tracking_mocked(
             "track order 99",
             active_orders=[
@@ -483,11 +582,15 @@ class GenieAgentTests(SimpleTestCase):
         self.assertEqual(
             outcome,
             AgentOutcome(
-                response="I couldn't find active order #99 in your account.",
+                response="I couldn't retrieve the status for order #99 right now. Please try again.",
                 blocked_action=None,
             ),
         )
-        mcp.call_tool.assert_not_awaited()
+        mcp.call_tool.assert_awaited_once_with(
+            tool_name="track_order",
+            arguments={"order_id": 99},
+            user_token="restricted-mcp-token",
+        )
 
     def test_contextual_numeric_selection_resolves_the_previous_question(self):
         mcp = SimpleNamespace(
@@ -511,13 +614,65 @@ class GenieAgentTests(SimpleTestCase):
 
         self.assertEqual(
             outcome,
-            AgentOutcome(response="Order #6 is currently Delivered.", blocked_action=None),
+            AgentOutcome(response="Order #6 is delivered.", blocked_action=None),
         )
         mcp.call_tool.assert_awaited_once_with(
             tool_name="track_order",
             arguments={"order_id": 6},
             user_token="restricted-mcp-token",
         )
+
+    def test_tracking_followup_rechecks_authoritative_status_instead_of_history(self):
+        mcp = SimpleNamespace(
+            get_delegated_token=AsyncMock(return_value="restricted-mcp-token"),
+            discover_tools=AsyncMock(return_value=[SimpleNamespace(name="track_order")]),
+            call_tool=AsyncMock(return_value={"id": 6, "status": "DELIVERED"}),
+        )
+        outcome, mcp, provider = self.run_tracking_mocked(
+            "Has it been delivered yet?",
+            active_orders=[{"id": 6, "status": "PREPARING"}],
+            history=[{
+                "role": "assistant",
+                "content": "Order #6 is currently Preparing.",
+            }],
+            mcp=mcp,
+        )
+
+        self.assertEqual(
+            outcome,
+            AgentOutcome(response="Order #6 is delivered.", blocked_action=None),
+        )
+        mcp.call_tool.assert_awaited_once_with(
+            tool_name="track_order",
+            arguments={"order_id": 6},
+            user_token="restricted-mcp-token",
+        )
+        provider.assert_not_called()
+
+    def test_short_status_followup_and_explicit_followup_order_id_are_rechecked(self):
+        history = [{"role": "assistant", "content": "Order #6 is on its way."}]
+        for message, expected_id in (("Any update?", 6), ("What about order #7?", 7)):
+            with self.subTest(message=message):
+                mcp = SimpleNamespace(
+                    get_delegated_token=AsyncMock(return_value="restricted-mcp-token"),
+                    discover_tools=AsyncMock(return_value=[SimpleNamespace(name="track_order")]),
+                    call_tool=AsyncMock(return_value={"id": expected_id, "status": "DELIVERED"}),
+                )
+                outcome, mcp, _provider = self.run_tracking_mocked(
+                    message,
+                    active_orders=[{"id": 6, "status": "OUT_FOR_DELIVERY"}],
+                    history=history,
+                    mcp=mcp,
+                )
+                self.assertEqual(
+                    outcome.response,
+                    f"Order #{expected_id} is delivered.",
+                )
+                mcp.call_tool.assert_awaited_once_with(
+                    tool_name="track_order",
+                    arguments={"order_id": expected_id},
+                    user_token="restricted-mcp-token",
+                )
 
     def test_contextual_ordinal_selection_resolves_the_displayed_order_list(self):
         mcp = SimpleNamespace(
@@ -541,7 +696,7 @@ class GenieAgentTests(SimpleTestCase):
 
         self.assertEqual(
             outcome,
-            AgentOutcome(response="Order #5 is currently Accepted.", blocked_action=None),
+            AgentOutcome(response="Order #5 is accepted.", blocked_action=None),
         )
         mcp.call_tool.assert_awaited_once_with(
             tool_name="track_order",
@@ -549,7 +704,7 @@ class GenieAgentTests(SimpleTestCase):
             user_token="restricted-mcp-token",
         )
 
-    def test_invalid_or_foreign_order_id_is_not_disclosed_or_tracked(self):
+    def test_invalid_or_foreign_order_id_uses_owner_scoped_tool_without_disclosure(self):
         outcome, mcp, _provider = self.run_tracking_mocked(
             "track order 99",
             active_orders=[{"id": 4, "status": "PLACED"}],
@@ -557,11 +712,14 @@ class GenieAgentTests(SimpleTestCase):
 
         self.assertEqual(
             outcome.response,
-            "I couldn't find active order #99 in your account.",
+            "I couldn't retrieve the status for order #99 right now. Please try again.",
         )
         self.assertNotIn("another user", outcome.response.lower())
-        mcp.get_delegated_token.assert_not_awaited()
-        mcp.call_tool.assert_not_awaited()
+        mcp.call_tool.assert_awaited_once_with(
+            tool_name="track_order",
+            arguments={"order_id": 99},
+            user_token="restricted-mcp-token",
+        )
 
     def test_tracking_service_failure_is_reported_without_inventing_status(self):
         mcp = SimpleNamespace(
@@ -1086,7 +1244,7 @@ class GenieAgentTests(SimpleTestCase):
         with patch("genie.agent.get_client", return_value=gemini), patch(
             "genie.agent.to_gemini_declarations", new=AsyncMock(return_value=[])
         ), self.assertRaises(GenieAgentError) as caught:
-            asyncio.run(run_agent("hello", user_token="private-jwt", mcp_client=mcp))
+                asyncio.run(run_agent("hello", user_token="private-jwt", mcp_client=mcp))
         self.assertNotIn("private-jwt", str(caught.exception))
 
     def test_maximum_tool_rounds_enforced(self):
@@ -1095,6 +1253,17 @@ class GenieAgentTests(SimpleTestCase):
                 interaction(calls=[call()], interaction_id="i1"),
                 interaction(calls=[call(call_id="c2")], interaction_id="i2"),
             ], max_tool_rounds=1)
+
+    def test_default_round_limit_allows_six_step_synthetic_tool_workflow(self):
+        responses = [
+            interaction(calls=[call("view_cart", {}, f"cart-{round_number}")], interaction_id=f"i-{round_number}")
+            for round_number in range(1, 7)
+        ]
+        responses.append(interaction(output="I checked the cart and finished the request."))
+        result, _gemini, mcp = self.run_mocked(responses)
+
+        self.assertEqual(result, "I checked the cart and finished the request.")
+        self.assertEqual(mcp.call_tool.await_count, 6)
 
     def test_consequential_action_blocked_without_app_authorization(self):
         mcp = SimpleNamespace(

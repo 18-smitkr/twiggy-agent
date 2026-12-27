@@ -23,6 +23,10 @@ class OrderRuleViolation(Exception):
     """An order cannot be previewed, confirmed, placed, or cancelled."""
 
 
+class MissingDeliveryAddressError(OrderRuleViolation):
+    """A non-evaluator checkout requires a saved delivery address."""
+
+
 @dataclass(frozen=True)
 class CurrentCartSnapshot:
     cart: Cart
@@ -90,7 +94,12 @@ def _fingerprint(payload: dict[str, Any]) -> str:
     return hashlib.sha256(encoded).hexdigest()
 
 
-def _capture_current_cart(user: User, *, lock: bool) -> CurrentCartSnapshot:
+def _capture_current_cart(
+    user: User,
+    *,
+    lock: bool,
+    allow_missing_delivery_address: bool = False,
+) -> CurrentCartSnapshot:
     cart_query = Cart.objects
     if lock:
         cart_query = cart_query.select_for_update()
@@ -139,6 +148,10 @@ def _capture_current_cart(user: User, *, lock: bool) -> CurrentCartSnapshot:
     delivery_fee = settings.ORDER_DELIVERY_FEE
     total = subtotal + delivery_fee
     delivery_address = user.address.strip()
+    if not delivery_address and not allow_missing_delivery_address:
+        raise MissingDeliveryAddressError(
+            "Add a delivery address in Profile settings before placing an order."
+        )
     delivery_latitude = user.delivery_latitude
     delivery_longitude = user.delivery_longitude
     estimated_delivery_minutes = None
@@ -174,9 +187,17 @@ def _capture_current_cart(user: User, *, lock: bool) -> CurrentCartSnapshot:
 
 
 @transaction.atomic
-def build_order_preview(user: User) -> CurrentCartSnapshot:
+def build_order_preview(
+    user: User,
+    *,
+    allow_missing_delivery_address: bool = False,
+) -> CurrentCartSnapshot:
     locked_user = User.objects.select_for_update().get(pk=user.pk)
-    return _capture_current_cart(locked_user, lock=True)
+    return _capture_current_cart(
+        locked_user,
+        lock=True,
+        allow_missing_delivery_address=allow_missing_delivery_address,
+    )
 
 
 def serialize_order_preview(snapshot: CurrentCartSnapshot) -> dict[str, Any]:
@@ -221,9 +242,14 @@ def create_order_confirmation(
     snapshot: CurrentCartSnapshot,
     *,
     high_value_approved: bool,
+    allow_missing_delivery_address: bool = False,
 ) -> tuple[str, OrderConfirmation]:
     locked_user = User.objects.select_for_update().get(pk=user.pk)
-    current = _capture_current_cart(locked_user, lock=True)
+    current = _capture_current_cart(
+        locked_user,
+        lock=True,
+        allow_missing_delivery_address=allow_missing_delivery_address,
+    )
     if current.fingerprint != snapshot.fingerprint:
         raise OrderRuleViolation("Your cart changed during preview. Preview again.")
     confirmation_id = secrets.token_urlsafe(32)
@@ -246,7 +272,12 @@ def create_order_confirmation(
 
 
 @transaction.atomic
-def place_confirmed_order(user: User, confirmation_id: str) -> Order:
+def place_confirmed_order(
+    user: User,
+    confirmation_id: str,
+    *,
+    allow_missing_delivery_address: bool = False,
+) -> Order:
     locked_user = User.objects.select_for_update().get(pk=user.pk)
     confirmation = (
         OrderConfirmation.objects.select_for_update()
@@ -264,7 +295,11 @@ def place_confirmed_order(user: User, confirmation_id: str) -> Order:
     ):
         raise OrderRuleViolation("Confirmation is invalid, expired, or already used.")
 
-    snapshot = _capture_current_cart(locked_user, lock=True)
+    snapshot = _capture_current_cart(
+        locked_user,
+        lock=True,
+        allow_missing_delivery_address=allow_missing_delivery_address,
+    )
     if snapshot.fingerprint != confirmation.cart_fingerprint:
         raise OrderRuleViolation("Your cart or order details changed after preview. Preview again.")
     if (

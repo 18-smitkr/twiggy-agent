@@ -42,6 +42,7 @@ def make_user(username: str):
         username=username,
         email=f"{username}@example.com",
         password="StrongPassword!42",
+        address="10 Test Road, Bengaluru",
     )
 
 
@@ -538,6 +539,50 @@ def test_message_passes_saved_city_and_coordinate_availability_to_agent(coordina
 
 
 @pytest.mark.django_db
+def test_message_supplies_owned_terminal_orders_for_current_status_tracking():
+    user = make_user("terminal-order-context")
+    restaurant = Restaurant.objects.create(
+        name="Status Context Kitchen", city="Bengaluru", is_open=True
+    )
+    delivered = Order.objects.create(
+        user=user,
+        restaurant=restaurant,
+        status=Order.Status.DELIVERED,
+        subtotal=Decimal("20.00"),
+        delivery_fee=Decimal("0.00"),
+        total=Decimal("20.00"),
+        delivery_address=user.address,
+    )
+    cancelled = Order.objects.create(
+        user=user,
+        restaurant=restaurant,
+        status=Order.Status.CANCELLED,
+        subtotal=Decimal("30.00"),
+        delivery_fee=Decimal("0.00"),
+        total=Decimal("30.00"),
+        delivery_address=user.address,
+    )
+    conversation = Conversation.objects.create(user=user, title="Order status")
+    client, _token = authenticated_client(user)
+
+    with patch(
+        "conversations.views.run_agent",
+        new=AsyncMock(return_value=AgentOutcome(response="Checked.", blocked_action=None)),
+    ) as agent:
+        response = client.post(
+            f"/api/conversations/{conversation.pk}/messages/",
+            {"content": "What is the status of my orders?"},
+            format="json",
+        )
+
+    assert response.status_code == 201
+    assert {row["id"]: row["status"] for row in agent.await_args.kwargs["active_orders"]} == {
+        delivered.pk: Order.Status.DELIVERED,
+        cancelled.pk: Order.Status.CANCELLED,
+    }
+
+
+@pytest.mark.django_db
 def test_message_passes_only_current_users_delivered_order_preferences_to_agent():
     from menu.models import Dish
     from orders.models import OrderItem
@@ -775,6 +820,89 @@ def test_streaming_provider_failure_returns_sanitized_error_and_keeps_user_messa
 
 
 @pytest.mark.django_db(transaction=True)
+def test_streaming_provider_failure_after_completed_cart_action_preserves_cart_without_replay(caplog):
+    user = make_user("stream-cart-provider-failure")
+    conversation = Conversation.objects.create(user=user, title="Streaming cart recovery")
+    client, _token = authenticated_client(user)
+    request_id = "90e259fb965d40479335d4538e995b47"
+
+    async def fail_after_persisted_cart_action(_content, *, on_progress, **_kwargs):
+        cart_action = AgentProgressEvent("add_to_cart", "Updating your cart", "started")
+        on_progress(cart_action)
+        await sync_to_async(add_cart_item)(user)
+        on_progress(AgentProgressEvent("add_to_cart", "Updating your cart", "completed"))
+        raise GenieAgentError(
+            "Synthetic provider continuation failure",
+            stage="provider_request",
+            category="provider_request_failed",
+            http_status=503,
+            error_type="APIConnectionError",
+            provider_code="UNAVAILABLE",
+        )
+
+    with patch(
+        "conversations.views.run_agent", new=AsyncMock(side_effect=fail_after_persisted_cart_action)
+    ):
+        response = client.post(
+            f"/api/conversations/{conversation.pk}/messages/stream/",
+            {"content": "Add the synthetic bowl", "request_id": request_id},
+            format="json",
+            HTTP_X_REQUEST_ID=request_id,
+        )
+        stream = read_stream(response)
+
+    assert response.status_code == 200
+    assert stream.count('"action":"add_to_cart"') == 2
+    assert '"status":"completed"' in stream
+    assert stream.count("event: error") == 1
+    assert "event: complete" not in stream
+    assert CartItem.objects.filter(cart__user=user).count() == 1
+    assert CartItem.objects.get(cart__user=user).quantity == 2
+    assert conversation.messages.filter(role=Message.Role.USER).count() == 1
+    assert not conversation.messages.filter(role=Message.Role.ASSISTANT).exists()
+    assert (
+        "genie_failure stage=provider_request category=provider_request_failed "
+        "http_status=503 error_type=APIConnectionError provider_code=UNAVAILABLE "
+        f"request_id={request_id}"
+    ) in caplog.text
+
+
+@pytest.mark.django_db(transaction=True)
+def test_streaming_tool_round_limit_returns_safe_recovery_instead_of_generic_503(caplog):
+    user = make_user("stream-round-limit")
+    conversation = Conversation.objects.create(user=user, title="Streaming recovery")
+    client, _token = authenticated_client(user)
+    request_id = str(uuid4())
+
+    async def limited_agent(_content, *, on_progress, **_kwargs):
+        on_progress(AgentProgressEvent("add_to_cart", "Updating your cart", "completed"))
+        raise GenieAgentError(
+            "Internal tool round limit detail",
+            category="tool_round_limit",
+        )
+
+    with patch("conversations.views.run_agent", new=AsyncMock(side_effect=limited_agent)):
+        response = client.post(
+            f"/api/conversations/{conversation.pk}/messages/stream/",
+            {"content": "Add the synthetic bowl", "request_id": request_id},
+            format="json",
+            HTTP_X_REQUEST_ID=request_id,
+        )
+        stream = read_stream(response)
+
+    assert response.status_code == 200
+    assert stream.count("event: complete") == 1
+    assert "event: error" not in stream
+    assert "Please review your cart before trying again." in stream
+    assert "Internal tool round limit detail" not in stream
+    assert (
+        f"genie_failure stage=agent_orchestration category=tool_round_limit "
+        f"http_status=None error_type=None provider_code=None request_id={request_id}"
+    ) in caplog.text
+    assert conversation.messages.filter(role=Message.Role.ASSISTANT).count() == 1
+
+
+@pytest.mark.django_db(transaction=True)
 @override_settings(MODEL_PROVIDER="gemini")
 def test_streaming_with_deterministic_provider_calls_real_local_mcp_asgi(monkeypatch):
     import httpx
@@ -927,7 +1055,7 @@ def test_streaming_with_deterministic_provider_calls_real_local_mcp_asgi(monkeyp
 
 
 @pytest.mark.django_db
-def test_message_includes_only_owned_active_orders_across_conversations():
+def test_message_includes_recent_owned_orders_across_conversations():
     user = make_user("order-context-owner")
     current_conversation = Conversation.objects.create(user=user, title="Current chat")
     Conversation.objects.create(user=user, title="Earlier chat")
@@ -935,7 +1063,7 @@ def test_message_includes_only_owned_active_orders_across_conversations():
     Conversation.objects.create(user=other_user, title="Other user's chat")
     owned_placed = make_api_order(user, Order.Status.PLACED)
     owned_delivery = make_api_order(user, Order.Status.OUT_FOR_DELIVERY)
-    make_api_order(user, Order.Status.CANCELLED)
+    owned_cancelled = make_api_order(user, Order.Status.CANCELLED)
     make_api_order(other_user, Order.Status.ACCEPTED)
     client, _token = authenticated_client(user)
 
@@ -953,8 +1081,9 @@ def test_message_includes_only_owned_active_orders_across_conversations():
 
     assert response.status_code == 201
     assert agent.await_args.kwargs["active_orders"] == [
-        {"id": owned_placed.pk, "status": Order.Status.PLACED},
+        {"id": owned_cancelled.pk, "status": Order.Status.CANCELLED},
         {"id": owned_delivery.pk, "status": Order.Status.OUT_FOR_DELIVERY},
+        {"id": owned_placed.pk, "status": Order.Status.PLACED},
     ]
 
 
@@ -1093,6 +1222,44 @@ def test_authenticated_order_preview_uses_one_trusted_snapshot_and_creates_no_or
     assert "confirmation_id" not in response_text
     assert "confirmation_token_hash" not in response_text
     assert "authorized_actions" not in response_text
+
+
+@pytest.mark.django_db
+def test_application_order_preview_requires_address_and_keeps_cart_intact():
+    user = make_user("missing-address-preview")
+    user.address = " \t\n "
+    user.save(update_fields=("address",))
+    conversation = Conversation.objects.create(user=user, title="Preview")
+    cart, _dish = add_cart_item(user)
+    client, _token = authenticated_client(user)
+
+    response = client.post(
+        f"/api/conversations/{conversation.pk}/order-previews/",
+        {},
+        format="json",
+    )
+
+    assert response.status_code == 409
+    assert "delivery address" in response.data["detail"].lower()
+    assert cart.items.get().quantity == 2
+    assert not PendingAction.objects.filter(conversation=conversation).exists()
+    assert not Order.objects.filter(user=user).exists()
+
+
+@pytest.mark.django_db
+def test_delegated_mcp_preview_cannot_use_evaluator_missing_address_exception():
+    user = make_user("delegated-missing-address")
+    user.address = "   "
+    user.save(update_fields=("address",))
+    cart, _dish = add_cart_item(user)
+    client, _token = mcp_authenticated_client(user)
+
+    response = client.post("/api/mcp/order-preview/", {}, format="json")
+
+    assert response.status_code == 409
+    assert response.data["detail"] == "The current cart cannot be previewed."
+    assert cart.items.get().quantity == 2
+    assert not OrderConfirmation.objects.filter(user=user).exists()
 
 
 @pytest.mark.django_db
@@ -2696,6 +2863,7 @@ def test_external_evaluation_token_completes_contract_through_real_mcp_client(mo
     token = token_response.data["token"]
     token_claims = AccessToken(token)
     user = User.objects.get(pk=token_claims["user_id"])
+    assert user.address == ""
 
     restaurant = Restaurant.objects.create(
         name="Synthetic MCP Contract Kitchen",

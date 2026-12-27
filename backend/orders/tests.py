@@ -137,6 +137,43 @@ def test_order_preview_returns_complete_server_calculated_preview_and_confirmati
 
 
 @pytest.mark.django_db
+@pytest.mark.parametrize("address", ["", "   ", "\t\r\n"])
+def test_order_preview_rejects_missing_delivery_address_and_preserves_cart(address: str) -> None:
+    _, cart, item, user = make_dish(quantity=1)
+    user.address = address
+    user.save(update_fields=("address",))
+
+    response = preview_order(auth_client(user))
+
+    assert response.status_code == 400
+    assert "delivery address" in response.data["detail"].lower()
+    assert CartItem.objects.filter(pk=item.pk, cart=cart).exists()
+    assert Order.objects.filter(user=user).count() == 0
+
+
+@pytest.mark.django_db
+def test_place_rechecks_delivery_address_without_requiring_coordinates() -> None:
+    _, cart, item, user = make_dish(quantity=1)
+    response = preview_order(auth_client(user))
+    assert response.status_code == 200
+    assert response.data["preview"]["delivery_location"] == {
+        "latitude": None,
+        "longitude": None,
+    }
+
+    user.address = "  \n"
+    user.save(update_fields=("address",))
+    placed = place_order(auth_client(user), response.data["confirmation_id"])
+
+    assert placed.status_code == 400
+    assert "delivery address" in placed.data["detail"].lower()
+    assert CartItem.objects.filter(pk=item.pk, cart=cart).exists()
+    assert Order.objects.filter(user=user).count() == 0
+    confirmation = OrderConfirmation.objects.get(user=user)
+    assert confirmation.consumed_at is None
+
+
+@pytest.mark.django_db
 def test_order_preview_calculates_eta_and_returns_external_ids_and_location() -> None:
     restaurant = Restaurant.objects.create(
         external_id="R001", name="Order Kitchen", city="Bengaluru", is_open=True,

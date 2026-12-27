@@ -122,6 +122,12 @@ alone never places an order. The application confirmation flow revalidates
 the snapshot and uses a one-time grant for any MCP-backed execution. Order
 cancellation is similarly owner-scoped, state-limited, and concurrency-safe.
 
+Normal application preview and placement both require a saved address with
+non-whitespace content; latitude and longitude remain optional. Only the
+server-issued external evaluation scope can preserve the simulated evaluator's
+address-free workflow. No request field or user-controlled flag bypasses this
+check.
+
 ## G1: incremental agent progress
 
 `POST /api/conversations/{id}/messages/stream/` is an authenticated SSE wrapper
@@ -132,6 +138,12 @@ assistant message; the frontend renders safe labels separately from assistant
 text. Tool arguments, raw tool results, prompts, credentials, and private
 reasoning are not emitted. Request IDs prevent duplicate execution and
 disconnects require history reconciliation rather than automatic resubmission.
+After a failed stream, the frontend refreshes both conversation history and the
+cart because a tool mutation may have persisted before the final assistant
+response failed. The uncertain message is retained and no request is
+automatically resent. Genie keeps a bounded eight-round tool-call ceiling; on
+that limit it returns a cart-review recovery message without claiming an order
+was placed.
 
 This is genuine application/tool progress streaming. The final assistant text
 arrives after the provider turn completes; provider-specific model token

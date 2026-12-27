@@ -18,6 +18,7 @@ from conversations.models import Conversation, PendingAction
 from orders.models import Order
 from orders.services import (
     CurrentCartSnapshot,
+    MissingDeliveryAddressError,
     OrderRuleViolation,
     build_order_preview,
     create_order_confirmation,
@@ -244,6 +245,8 @@ def create_order_placement_pending_action(
             if include_snapshot:
                 return action, snapshot
             return action
+    except MissingDeliveryAddressError:
+        raise
     except OrderRuleViolation as exc:
         raise PendingActionError("The current cart cannot be previewed.") from exc
 

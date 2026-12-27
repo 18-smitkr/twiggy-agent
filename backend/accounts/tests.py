@@ -361,6 +361,7 @@ def test_mcp_permission_matrix_denies_unallowlisted_routes_and_methods_without_w
         email="mcp-matrix@example.com",
         city="Bengaluru",
         password="StrongPassword!42",
+        address="10 Test Road, Bengaluru",
     )
     other = User.objects.create_user(
         username="mcp-matrix-other", email="mcp-matrix-other@example.com"

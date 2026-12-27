@@ -18,6 +18,7 @@ import type { OptimisticMessage } from './chatMessages.js'
 import { postConversationMessageStream } from './conversationStream'
 import { markProgressUncertain, mergeProgressEvent, type ToolProgress } from './sseProgress.js'
 import { orderOutcomeText, shouldShowDeliveryEta, shouldShowDeliveryTimeline } from './orderPresentation.js'
+import { DELIVERY_ADDRESS_REQUIRED_MESSAGE, isDeliveryAddressMissing, isMissingDeliveryAddressNotice } from './deliveryAddress.js'
 
 const money = (v?: string | null) => v == null ? '—' : `₹${Number(v).toLocaleString('en-IN', { minimumFractionDigits: 0, maximumFractionDigits: 2 })}`
 const errorText = (e: unknown) => e instanceof Error ? e.message : 'Something went wrong. Please try again.'
@@ -170,13 +171,22 @@ function Workspace({ onLogout, mobileMenu, setMobileMenu }: { onLogout: () => vo
   }
   const startCheckout = async () => {
     setCartOpen(false)
+    if (profile.data && isDeliveryAddressMissing(profile.data)) {
+      setNotice(DELIVERY_ADDRESS_REQUIRED_MESSAGE)
+      setSection('profile')
+      return
+    }
     try {
       let id = conversationId
       if (!id) { const c = await post<Conversation>('/conversations/', { title: 'My order' }); id = c.id; setConversationId(id); await qc.invalidateQueries({ queryKey: queryKeys.conversations }) }
       const p = await post<Preview>(`/conversations/${id}/order-previews/`)
       setPreview(p)
       setSection('genie')
-    } catch (e) { setNotice(errorText(e)) }
+    } catch (e) {
+      const message = errorText(e)
+      setNotice(message)
+      if (isMissingDeliveryAddressNotice(message)) setSection('profile')
+    }
   }
   const selectConversation = (c: Conversation) => { setConversationId(c.id); setSection('genie'); setPreview(null); setMobileMenu(false) }
   const nav = (s: typeof section) => { setSection(s); setMobileMenu(false); if (s !== 'genie') setPreview(null) }
@@ -185,7 +195,7 @@ function Workspace({ onLogout, mobileMenu, setMobileMenu }: { onLogout: () => vo
     {mobileMenu && <button className="mobile-scrim" aria-label="Close navigation" onClick={() => setMobileMenu(false)} />}
     <aside ref={sidebar} className={`sidebar ${mobileMenu ? 'sidebar-open' : ''}`}><Link to="/" className="brand"><span className="brand-mark"><Sparkles size={19} /></span><span>twiggy<span className="brand-light"> genie</span></span></Link><button className="new-chat" onClick={newConversation}><Plus size={17} /> New conversation <span>⌘ K</span></button><div className="side-label">YOUR SPACE</div><nav className="main-nav"><button className={section === 'discover' ? 'selected' : ''} onClick={() => nav('discover')}><Compass size={18} /> Discover <span className="nav-dot" /></button><button className={section === 'genie' ? 'selected' : ''} onClick={() => nav('genie')}><MessageCircle size={18} /> Genie chat</button><button className={section === 'orders' ? 'selected' : ''} onClick={() => nav('orders')}><ShoppingBag size={18} /> My orders</button></nav><div className="side-label history-label">RECENT CONVERSATIONS <button aria-label="New conversation" onClick={newConversation}><Plus size={14} /></button></div><div className="history-list">{conversations.data?.slice(0, 8).map(c => <button key={c.id} title={c.title} className={`history-item ${c.id === conversationId ? 'history-active' : ''}`} onClick={() => selectConversation(c)}><span className="history-icon">↗</span>{c.title}</button>)}{conversations.isLoading && <span className="muted tiny">Loading conversations…</span>}{conversations.data?.length === 0 && <span className="muted tiny">Your conversations will appear here.</span>}</div><div className="sidebar-bottom"><button className="profile-button" onClick={() => nav('profile')}><div className="avatar">{profile.data?.first_name?.[0] || profile.data?.username?.[0] || 'G'}</div><div className="profile-mini"><strong>{profile.data?.first_name || profile.data?.username || 'Your profile'}</strong><span>{profile.data?.city || 'Add your city'}</span></div><Settings2 size={17} /></button><button className="logout-link" onClick={onLogout}><LogOut size={15} /> Sign out</button></div></aside>
     <main className="workspace-main"><header className="topbar"><button className="mobile-menu-btn icon-btn" aria-label="Open navigation" onClick={() => setMobileMenu(true)}><Menu size={20} /></button><div className="breadcrumb">{section === 'genie' ? <><span>Workspace</span><span className="crumb-slash">/</span><strong>{activeConversation?.title || 'Genie chat'}</strong></> : <strong>{section === 'discover' ? 'Discover' : section === 'orders' ? 'My orders' : 'Your profile'}</strong>}</div><button className="cart-shortcut" onClick={() => setCartOpen(true)}><ShoppingBag size={17} /><span>My bag</span><b>{cart.data?.total_item_count || 0}</b></button></header><div className="main-scroll">
-      {section === 'genie' && <ChatPage conversationId={conversationId} setConversationId={setConversationId} setPreview={setPreview} setNotice={setNotice} onDiscover={() => setSection('discover')} liveOrderStatusNotices={liveOrderStatusNotices} />}
+      {section === 'genie' && <ChatPage conversationId={conversationId} setConversationId={setConversationId} setPreview={setPreview} setNotice={setNotice} onOpenProfile={() => nav('profile')} onDiscover={() => setSection('discover')} liveOrderStatusNotices={liveOrderStatusNotices} />}
       {section === 'discover' && <DiscoverPage onNotice={setNotice} profile={profile.data} profileLoading={profile.isLoading} profileError={profile.isError} onOpenProfile={() => nav('profile')} />}
       {section === 'orders' && <OrdersPage onNotice={setNotice} onCancellationStart={() => setOrderOutcome(null)} onCancellationSuccess={order => setOrderOutcome({ kind: 'cancelled', order })} />}
       {section === 'profile' && <ProfilePage />}
@@ -229,7 +239,7 @@ function ToolTrace({ events }: { events: ToolProgress[] }) {
   </div>
 }
 
-function ChatPage({ conversationId, setConversationId, setPreview, setNotice, onDiscover, liveOrderStatusNotices }: { conversationId: number | null; setConversationId: (id: number) => void; setPreview: (p: Preview) => void; setNotice: (s: string) => void; onDiscover: () => void; liveOrderStatusNotices: LiveOrderStatusNotice[] }) {
+function ChatPage({ conversationId, setConversationId, setPreview, setNotice, onOpenProfile, onDiscover, liveOrderStatusNotices }: { conversationId: number | null; setConversationId: (id: number) => void; setPreview: (p: Preview) => void; setNotice: (s: string) => void; onOpenProfile: () => void; onDiscover: () => void; liveOrderStatusNotices: LiveOrderStatusNotice[] }) {
   const [draft, setDraft] = useState('')
   const [busy, setBusy] = useState(false)
   const [sendingConversationId, setSendingConversationId] = useState<number | null>(null)
@@ -345,6 +355,7 @@ function ChatPage({ conversationId, setConversationId, setPreview, setNotice, on
       updateOptimisticMessages(current => removeOptimisticMessage(current, optimistic.message.id))
       setStreamActivity(null)
       void queryClient.invalidateQueries({ queryKey: conversationKey, exact: true })
+      void queryClient.invalidateQueries({ queryKey: queryKeys.cart })
       if (currentConversationId.current === id && response.pending_action_id && response.order_preview) setPreview({ pending_action_id: response.pending_action_id, status: response.status || 'AWAITING_CONFIRMATION', expires_at: response.expires_at || '', order_preview: response.order_preview })
     } catch (e) {
       updateOptimisticMessages(current => markOptimisticUncertain(current, optimistic.message.id))
@@ -352,10 +363,15 @@ function ChatPage({ conversationId, setConversationId, setPreview, setNotice, on
         ? { ...current, events: markProgressUncertain(current.events) }
         : current)
       if (id !== null) void queryClient.invalidateQueries({ queryKey: messageQueryKey(id), exact: true })
+      void queryClient.invalidateQueries({ queryKey: queryKeys.cart })
       if (currentConversationId.current === id && draftRevision.current === submittedDraftRevision) {
         setDraft(current => current || submitted)
       }
-      setNotice(`${errorText(e)} Your message may have been saved. Check the conversation before retrying.`)
+      const failure = errorText(e)
+      const recovery = /your message (?:was|may have been) saved/i.test(failure)
+        ? ''
+        : ' Your message may have been saved; check the conversation before retrying.'
+      setNotice(`${failure}${recovery}`)
     } finally {
       sending.current = false
       setSendingConversationId(null)
@@ -364,7 +380,7 @@ function ChatPage({ conversationId, setConversationId, setPreview, setNotice, on
   }
   const starters = ['Find me something comforting', 'What’s good for a quick lunch?', 'Show me vegetarian favourites']
   return <div ref={area} className="chat-page"><div className="chat-topline"><div className="genie-presence"><span className="presence-orb"><Sparkles size={16} /></span><div><strong>Genie is here</strong><span>Ready when you are</span></div></div><div className="delivery-pill"><MapPin size={14} />{profile?.city || 'Set your location'}<ChevronDown size={14} /></div></div>
-    {messagesQuery.isLoading && conversationId !== null && messages.length === 0 ? <div className="conversation chat-loading" role="status">Loading this conversation…</div> : messagesQuery.isError && messages.length === 0 ? <div className="conversation chat-load-error" role="alert"><p>{errorText(messagesQuery.error)}</p><button className="soft-btn" onClick={() => void messagesQuery.refetch()}>Try again</button></div> : messages.length === 0 ? <div className="welcome"><div className="welcome-spark"><Sparkles size={19} /></div><span className="eyebrow">YOUR PERSONAL FOOD GENIE</span><h1>What sounds<br />good <em>today?</em></h1><p>Tell me what you’re in the mood for, and I’ll find something you’ll love.</p><div className="starter-grid">{starters.map((s, i) => <button key={s} className="starter-card" onClick={() => send(s)}><span>{['✳', '☼', '♡'][i]}</span>{s}<ArrowRight size={15} /></button>)}</div><button className="discover-inline" onClick={onDiscover}><Compass size={16} /> Browse restaurants instead</button></div> : <div className="conversation" aria-live="polite"><div className="date-chip">TODAY</div>{displayMessages.map(m => <div key={m.id} className={`message-row ${m.role === 'user' ? 'message-user' : 'message-assistant'}`}><div className={`message-avatar ${m.role === 'user' ? 'user-avatar' : ''}`}>{m.role === 'user' ? (profile?.first_name?.[0] || profile?.username?.[0] || 'Y') : <Sparkles size={14} />}</div><div className="message-content"><div className="message-meta"><strong>{m.role === 'user' ? 'You' : 'Genie'}</strong><span>{new Date(m.created_at).toLocaleTimeString([], { hour: 'numeric', minute: '2-digit' })}</span></div>{m.role === 'assistant' ? <><SafeMarkdown content={m.content} /><ToolTrace events={storedToolTrace('tool_trace' in m ? m.tool_trace : undefined)} /></> : <><p className="message-bubble">{m.content}</p>{activeStreamMessageId === m.id && activeStreamActivity && <ToolTrace events={activeStreamActivity.events} />}</>}{typeof m.id === 'number' && uncertainMessageIds.has(m.id) && <span className="message-send-status" role="status">Send status uncertain. Your message may have been saved; check history before retrying.</span>}</div></div>)}{messagesQuery.isError && <div className="chat-inline-error" role="status">Could not refresh conversation history. Showing the latest available messages.<button onClick={() => void messagesQuery.refetch()}>Retry</button></div>}{busy && sendingConversationId === conversationId && <div className="message-row message-assistant" aria-label="Genie is thinking"><div className="message-avatar"><Sparkles size={14} /></div><div className="typing-bubble"><i /><i /><i /></div></div>}<div ref={end} /></div>}
+    {messagesQuery.isLoading && conversationId !== null && messages.length === 0 ? <div className="conversation chat-loading" role="status">Loading this conversation…</div> : messagesQuery.isError && messages.length === 0 ? <div className="conversation chat-load-error" role="alert"><p>{errorText(messagesQuery.error)}</p><button className="soft-btn" onClick={() => void messagesQuery.refetch()}>Try again</button></div> : messages.length === 0 ? <div className="welcome"><div className="welcome-spark"><Sparkles size={19} /></div><span className="eyebrow">YOUR PERSONAL FOOD GENIE</span><h1>What sounds<br />good <em>today?</em></h1><p>Tell me what you’re in the mood for, and I’ll find something you’ll love.</p><div className="starter-grid">{starters.map((s, i) => <button key={s} className="starter-card" onClick={() => send(s)}><span>{['✳', '☼', '♡'][i]}</span>{s}<ArrowRight size={15} /></button>)}</div><button className="discover-inline" onClick={onDiscover}><Compass size={16} /> Browse restaurants instead</button></div> : <div className="conversation" aria-live="polite"><div className="date-chip">TODAY</div>{displayMessages.map(m => <div key={m.id} className={`message-row ${m.role === 'user' ? 'message-user' : 'message-assistant'}`}><div className={`message-avatar ${m.role === 'user' ? 'user-avatar' : ''}`}>{m.role === 'user' ? (profile?.first_name?.[0] || profile?.username?.[0] || 'Y') : <Sparkles size={14} />}</div><div className="message-content"><div className="message-meta"><strong>{m.role === 'user' ? 'You' : 'Genie'}</strong><span>{new Date(m.created_at).toLocaleTimeString([], { hour: 'numeric', minute: '2-digit' })}</span></div>{m.role === 'assistant' ? <><SafeMarkdown content={m.content} />{isMissingDeliveryAddressNotice(m.content) && <button type="button" className="text-btn" onClick={onOpenProfile}>Profile settings <ArrowRight size={13} /></button>}<ToolTrace events={storedToolTrace('tool_trace' in m ? m.tool_trace : undefined)} /></> : <><p className="message-bubble">{m.content}</p>{activeStreamMessageId === m.id && activeStreamActivity && <ToolTrace events={activeStreamActivity.events} />}</>}{typeof m.id === 'number' && uncertainMessageIds.has(m.id) && <span className="message-send-status" role="status">Send status uncertain.</span>}</div></div>)}{messagesQuery.isError && <div className="chat-inline-error" role="status">Could not refresh conversation history. Showing the latest available messages.<button onClick={() => void messagesQuery.refetch()}>Retry</button></div>}{busy && sendingConversationId === conversationId && <div className="message-row message-assistant" aria-label="Genie is thinking"><div className="message-avatar"><Sparkles size={14} /></div><div className="typing-bubble"><i /><i /><i /></div></div>}<div ref={end} /></div>}
       <div className="composer-wrap"><form className="composer" onSubmit={e => { e.preventDefault(); void send() }}><textarea aria-label="Message Genie" value={draft} onChange={e => { draftRevision.current += 1; setDraft(e.target.value) }} placeholder="Tell Genie what you’re craving…" rows={1} onKeyDown={e => { if (e.key === 'Enter' && !e.shiftKey) { e.preventDefault(); void send() } }} /><div className="composer-tools"><span><Sparkles size={13} /> Genie understands your preferences</span><button type="submit" className="send-btn" aria-label="Send message" disabled={!draft.trim() || busy}><Send size={16} /></button></div></form><span className="composer-legal">Genie can make mistakes. Always check dish details and allergens.</span></div>
     </div>
 }

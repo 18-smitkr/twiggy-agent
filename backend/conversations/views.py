@@ -24,8 +24,9 @@ from rest_framework_simplejwt.tokens import AccessToken
 from accounts.authentication import (
     APPLICATION_PURPOSE,
     CREDENTIAL_PURPOSE_CLAIM,
+    MCP_EXTERNAL_SCOPES,
     MCP_PURPOSE,
-    MCP_SCOPE_ORDER_PLACE,
+    MCP_SCOPES_CLAIM,
     ApplicationPurposePermission,
     CredentialPurposePermission,
     MCPExecutionPermission,
@@ -60,6 +61,7 @@ from conversations.serializers import (
     validate_no_sensitive_tokens,
 )
 from orders.services import (
+    MissingDeliveryAddressError,
     OrderRuleViolation,
     build_order_preview,
     cancel_order,
@@ -72,12 +74,15 @@ from orders.serializers import OrderSerializer, PlaceOrderRequestSerializer
 
 
 _EXECUTION_GRANT_HEADER_PATTERN = re.compile(r"\A[A-Za-z0-9_-]{43}\Z")
-_ACTIVE_ORDER_STATUSES = (
+_TRACKING_CONTEXT_ORDER_STATUSES = (
     Order.Status.PLACED,
     Order.Status.ACCEPTED,
     Order.Status.PREPARING,
     Order.Status.OUT_FOR_DELIVERY,
+    Order.Status.DELIVERED,
+    Order.Status.CANCELLED,
 )
+_MAX_TRACKING_CONTEXT_ORDERS = 20
 _STREAM_IDEMPOTENCY_LOCK = threading.Lock()
 
 
@@ -86,6 +91,15 @@ def _unsafe_conversation_response() -> Response:
         {"detail": "Conversation messages could not be safely processed."},
         status=status.HTTP_503_SERVICE_UNAVAILABLE,
     )
+
+
+def _is_external_evaluation_credential(request: Request) -> bool:
+    """Recognize only the exact server-issued evaluator MCP scope set."""
+    token = request.auth
+    if token is None or token.get(CREDENTIAL_PURPOSE_CLAIM) != MCP_PURPOSE:
+        return False
+    scopes = token.get(MCP_SCOPES_CLAIM)
+    return isinstance(scopes, list) and frozenset(scopes) == MCP_EXTERNAL_SCOPES
 
 
 def _genie_failure_response(
@@ -142,6 +156,8 @@ class ConversationOrderPreviewView(APIView):
         try:
             pending_action, snapshot = _create_preview(request.user, conversation)
             serialized_preview = serialize_order_preview(snapshot)
+        except MissingDeliveryAddressError as exc:
+            return Response({"detail": str(exc)}, status=status.HTTP_409_CONFLICT)
         except Exception:
             return Response(
                 {"detail": "Order preview is unavailable. Please review your cart and try again."},
@@ -269,22 +285,26 @@ class MCPOrderPreviewView(APIView):
     def post(self, request: Request) -> Response:
         serializer = SafeMCPOrderPreviewRequestSerializer(data=request.data)
         serializer.is_valid(raise_exception=True)
+        external_evaluation = _is_external_evaluation_credential(request)
         try:
-            snapshot = build_order_preview(request.user)
+            snapshot = build_order_preview(
+                request.user,
+                allow_missing_delivery_address=external_evaluation,
+            )
         except OrderRuleViolation:
             return Response(
                 {"detail": "The current cart cannot be previewed."},
                 status=status.HTTP_409_CONFLICT,
             )
         approval_required = snapshot.total > settings.ORDER_HIGH_VALUE_THRESHOLD
-        scopes = request.auth.get("credential_scopes", [])
-        external_order_scope = MCP_SCOPE_ORDER_PLACE in scopes
+        external_order_scope = external_evaluation
         if external_order_scope and not approval_required:
             try:
                 confirmation_id, confirmation = create_order_confirmation(
                     request.user,
                     snapshot,
                     high_value_approved=False,
+                    allow_missing_delivery_address=True,
                 )
             except OrderRuleViolation:
                 return Response(
@@ -336,6 +356,7 @@ class MCPExternalPlaceOrderView(APIView):
             order = place_confirmed_order(
                 request.user,
                 serializer.validated_data["confirmation_id"],
+                allow_missing_delivery_address=_is_external_evaluation_credential(request),
             )
         except OrderRuleViolation as exc:
             return Response({"detail": str(exc)}, status=status.HTTP_409_CONFLICT)
@@ -936,10 +957,11 @@ def _process_agent_message(
         active_orders = list(
             Order.objects.filter(
                 user=request.user,
-                status__in=_ACTIVE_ORDER_STATUSES,
+                status__in=_TRACKING_CONTEXT_ORDER_STATUSES,
             )
-            .order_by("id")
+            .order_by("-id")
             .values("id", "status")
+            [:_MAX_TRACKING_CONTEXT_ORDERS]
         )
         preference_memory = build_order_preference_memory(request.user.pk)
         agent_result = async_to_sync(run_agent)(
@@ -957,18 +979,34 @@ def _process_agent_message(
             on_progress=capture_progress,
         )
     except Exception as exc:
-        return _genie_failure_response(
-            request_id,
-            stage=getattr(exc, "stage", "agent_orchestration"),
-            category=getattr(exc, "category", "agent_failure"),
-            http_status=(
-                getattr(exc, "http_status", None)
-                if getattr(exc, "http_status", None) is not None
-                else safe_http_status(exc)
-            ),
-            error_type=getattr(exc, "error_type", None),
-            provider_code=getattr(exc, "provider_code", None),
-        )
+        stage = getattr(exc, "stage", "agent_orchestration")
+        category = getattr(exc, "category", "agent_failure")
+        if category == "tool_round_limit":
+            log_failure(
+                request_id=request_id,
+                stage=stage,
+                category=category,
+                http_status=safe_http_status(exc),
+            )
+            agent_result = AgentOutcome(
+                response=(
+                    "I couldn't finish checking that. Please review your cart before trying again."
+                ),
+                blocked_action=None,
+            )
+        else:
+            return _genie_failure_response(
+                request_id,
+                stage=stage,
+                category=category,
+                http_status=(
+                    getattr(exc, "http_status", None)
+                    if getattr(exc, "http_status", None) is not None
+                    else safe_http_status(exc)
+                ),
+                error_type=getattr(exc, "error_type", None),
+                provider_code=getattr(exc, "provider_code", None),
+            )
 
     preview_data = None
     if isinstance(agent_result, AgentOutcome):
@@ -995,6 +1033,16 @@ def _process_agent_message(
                 }
                 assistant_content = (
                     "I've prepared your order preview. Please review it before confirming."
+                )
+            except MissingDeliveryAddressError:
+                record_progress(
+                    AgentProgressEvent("preview_order", "Preparing order preview", "failed")
+                )
+                notify_progress(
+                    AgentProgressEvent("preview_order", "Preparing order preview", "failed")
+                )
+                assistant_content = (
+                    "Add a delivery address in Profile settings before placing your order."
                 )
             except Exception:
                 record_progress(

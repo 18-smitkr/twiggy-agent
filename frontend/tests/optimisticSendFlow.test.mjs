@@ -32,6 +32,13 @@ test('chat reconciles server IDs, keeps uncertain text, and protects newer draft
   assert.match(app, /uncertainMessageIds\.has\(m\.id\)[\s\S]*?message-send-status/)
 })
 
+test('chat reconciles cart state after a possibly persisted tool action without resending', () => {
+  assert.equal((send.match(/invalidateQueries\(\{ queryKey: queryKeys\.cart \}\)/g) ?? []).length, 2)
+  assert.match(send, /const recovery = \/your message/)
+  assert.doesNotMatch(send, /catch[\s\S]*?void send\(/)
+  assert.match(send, /markOptimisticUncertain\(/)
+})
+
 test('history requests remain keyed to their own conversation', () => {
   assert.match(app, /queryKey: messageQueryKey\(conversationId\)/)
   assert.match(app, /displayMessages\.map\(message => message\.id\)/)

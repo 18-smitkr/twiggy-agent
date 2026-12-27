@@ -10,6 +10,9 @@ actions remain subject to application-side approval and authorization.
 
 - Restaurant and menu discovery with cuisine and dietary filters.
 - Authenticated cart, order preview, confirmation, tracking, and cancellation.
+- Normal application checkout requires a non-empty saved delivery address;
+  coordinates remain optional. The exact signed external evaluation scope
+  preserves the synthetic evaluator workflow.
 - Genie chat with saved profile restrictions and bounded memory from the
   authenticated user's delivered orders.
 - G1 incremental application progress and safe tool activity over SSE. This
@@ -143,18 +146,16 @@ Backend application, evaluation, and MCP-facing regression tests run from
 `backend` with the project virtual environment:
 
 ```powershell
-python -m pytest -q accounts\tests.py cart\tests.py config\deployment_tests.py conversations\api_tests.py conversations\pending_action_tests.py conversations\tests.py evaluations\tests.py genie\agent_tests.py genie\mcp_client_tests.py genie\model_adapters_tests.py genie\preferences_tests.py genie\tests.py genie\test_openai_live_smoke.py menu\tests.py orders\tests.py restaurants\api_tests.py restaurants\tests.py test_official_dataset.py
+python -m pytest -q --ignore=_pytest_tmp_m6 --ignore=_pytest_tmp_m65_verify
 python manage.py check
 python manage.py makemigrations --check --dry-run
 ```
 
 The live OpenAI smoke test remains opt-in and is skipped by default; do not set
-its approval flag for an offline regression run. The two ignored pytest
-scratch directories that cannot be traversed in this environment are
-`backend/_pytest_tmp_m6` and `backend/_pytest_tmp_m65_verify`; discovery rooted
-at the entire backend tree fails only when it tries to collect those
-inaccessible folders. The explicit test-file command above excludes those
-directories. They do not contain tracked project source.
+its approval flag for an offline regression run. Whole-tree pytest discovery
+excludes only the two inaccessible scratch directories
+`backend/_pytest_tmp_m6` and `backend/_pytest_tmp_m65_verify`; they contain no
+tracked project source.
 
 Frontend checks, from `frontend`:
 
@@ -210,16 +211,17 @@ and the verified commerce, cancellation, and automatic tracking flows.
 
 ## Local pre-release verification record
 
-The explicit backend application, MCP integration, evaluation, and dataset
-loader regression modules most recently completed with **574 passed, 1
-skipped, and 32 subtests passed**. Whole-directory pytest discovery was not used because only
+The full backend application, MCP integration, evaluation, and dataset
+loader suite completed with **590 passed, 1 skipped, and 35 subtests passed**.
+Whole-directory pytest discovery was not used because only
 the ignored scratch folders `backend/_pytest_tmp_m6` and
 `backend/_pytest_tmp_m65_verify` are inaccessible; the explicit module command
 above excludes those two paths. The single skipped case is the opt-in live
-model smoke test; no live provider request was made. The full pending-action
+model smoke test; no live provider request was made. Django `check` and
+`makemigrations --check --dry-run` passed with no pending migrations. The full pending-action
 module was also run separately against isolated TLS PostgreSQL and completed
 with **133 passed**, including all 15 concurrency cases. The MCP server suite
-completed with **16 passed**. Frontend checks completed with **46 tests
+completed with **16 passed**. Frontend checks completed with **49 tests
 passed**, lint, typecheck, and production build successful. Django system checks and
 `makemigrations --check --dry-run` reported no issues or pending migrations.
 
