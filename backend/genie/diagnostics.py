@@ -51,6 +51,28 @@ _CATEGORIES = frozenset({
     "tool_round_limit",
     "invalid_agent_input",
 })
+_MCP_FAILURE_CATEGORIES = frozenset({
+    "tool_discovery_failed",
+    "tool_contract_failed",
+    "mcp_tool_call_failed",
+    "mcp_tool_result_error",
+    "execution_not_completed",
+})
+_MCP_TOOL_NAMES = frozenset({"place_order", "cancel_order"})
+_MCP_TOOL_ERROR_CODES = frozenset({
+    "application_confirmation_required",
+    "authorized_action_mismatch",
+    "backend_execution_rejected",
+    "backend_rejected_request",
+    "backend_error",
+    "backend_timeout",
+    "backend_unavailable",
+    "backend_redirect_rejected",
+    "insecure_execution_origin",
+    "invalid_execution_context",
+    "invalid_backend_response",
+    "unauthenticated",
+})
 
 
 def request_correlation_id(request: Any) -> str:
@@ -141,4 +163,58 @@ def log_failure(
         safe_provider_code_value,
         safe_request_id,
         extra={"genie_diagnostic": diagnostic},
+    )
+
+
+def log_mcp_execution_failure(
+    *,
+    request_id: str,
+    category: str,
+    tool: str,
+    grant_header_propagated: bool | None,
+    callback_available: bool | None,
+    execution_endpoint_reached: bool | None,
+    tool_error_code: str | None = None,
+    http_status: int | None = None,
+    error_type: str | None = None,
+) -> None:
+    """Log bounded confirmation diagnostics without request or credential data."""
+    safe_category = category if category in _MCP_FAILURE_CATEGORIES else "mcp_tool_call_failed"
+    safe_tool = tool if tool in _MCP_TOOL_NAMES else "unknown"
+    safe_code = tool_error_code if tool_error_code in _MCP_TOOL_ERROR_CODES else None
+    safe_status = (
+        http_status if isinstance(http_status, int) and not isinstance(http_status, bool)
+        and 100 <= http_status <= 599 else None
+    )
+    safe_request_id = (
+        request_id if isinstance(request_id, str) and _REQUEST_ID_PATTERN.fullmatch(request_id)
+        else uuid.uuid4().hex
+    )
+    safe_type = (
+        error_type if isinstance(error_type, str) and _ERROR_TYPE_PATTERN.fullmatch(error_type)
+        else None
+    )
+    diagnostic = {
+        "category": safe_category,
+        "tool": safe_tool,
+        "grant_header_propagated": grant_header_propagated if isinstance(grant_header_propagated, bool) else None,
+        "callback_available": callback_available if isinstance(callback_available, bool) else None,
+        "execution_endpoint_reached": execution_endpoint_reached if isinstance(execution_endpoint_reached, bool) else None,
+        "tool_error_code": safe_code,
+        "http_status": safe_status,
+        "error_type": safe_type,
+        "request_id": safe_request_id,
+    }
+    logger.warning(
+        "mcp_confirmation_failure category=%s tool=%s grant_header_propagated=%s callback_available=%s execution_endpoint_reached=%s tool_error_code=%s http_status=%s error_type=%s request_id=%s",
+        safe_category,
+        safe_tool,
+        diagnostic["grant_header_propagated"],
+        diagnostic["callback_available"],
+        diagnostic["execution_endpoint_reached"],
+        safe_code,
+        safe_status,
+        safe_type,
+        safe_request_id,
+        extra={"mcp_confirmation_diagnostic": diagnostic},
     )

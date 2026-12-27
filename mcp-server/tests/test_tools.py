@@ -580,6 +580,41 @@ async def test_django_execution_client_targets_only_new_endpoint_and_forwards_gr
 
 
 @pytest.mark.asyncio
+async def test_django_execution_client_allows_only_compose_internal_http_service():
+    seen = []
+
+    async def backend(request: httpx.Request) -> httpx.Response:
+        seen.append(request)
+        return httpx.Response(200, json={"pending_action": {"status": "COMPLETED"}})
+
+    http_client = httpx.AsyncClient(
+        transport=httpx.MockTransport(backend),
+        base_url="http://django:8000",
+        follow_redirects=False,
+    )
+    commerce = DjangoCommerceClient("http://django:8000", client=http_client)
+    context = MCPExecutionRequestContext(
+        execution_grant="h" * 43,
+        conversation_id=12,
+        pending_action_id=34,
+        operation="place_order",
+    )
+
+    result = await commerce.execute_authorized_operation(
+        access_token="delegated-mcp-token",
+        execution_context=context,
+    )
+
+    assert result == {"pending_action": {"status": "COMPLETED"}}
+    assert len(seen) == 1
+    assert seen[0].url.host == "django"
+    assert seen[0].url.port == 8000
+    assert seen[0].url.path == "/api/mcp/conversations/12/pending-actions/34/execute/"
+    assert seen[0].headers["X-Twiggy-Execution-Grant"] == "h" * 43
+    await http_client.aclose()
+
+
+@pytest.mark.asyncio
 async def test_django_execution_client_rejects_redirect_without_forwarding_to_destination():
     seen = []
 

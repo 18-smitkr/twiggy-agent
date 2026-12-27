@@ -41,7 +41,17 @@ ALLOWED_TOOL_NAMES = frozenset(TOOL_ACCESS)
 class MCPClientError(RuntimeError):
     """Safe base class for MCP connection, protocol, and invocation failures."""
 
-    def __init__(self, message: str, *, status_code: int | None = None):
+    def __init__(
+        self,
+        message: str,
+        *,
+        status_code: int | None = None,
+        diagnostic_category: str | None = None,
+        tool_error_code: str | None = None,
+        grant_header_propagated: bool | None = None,
+        callback_available: bool | None = None,
+        execution_endpoint_reached: bool | None = None,
+    ):
         super().__init__(message)
         self.status_code = (
             status_code
@@ -49,6 +59,11 @@ class MCPClientError(RuntimeError):
             and 100 <= status_code <= 599
             else None
         )
+        self.diagnostic_category = diagnostic_category
+        self.tool_error_code = tool_error_code
+        self.grant_header_propagated = grant_header_propagated
+        self.callback_available = callback_available
+        self.execution_endpoint_reached = execution_endpoint_reached
 
 
 class MCPConfigurationError(MCPClientError):
@@ -160,9 +175,15 @@ class _ExecutionGrantAuth(_HTTPX2AuthBase):
 
     requires_request_body = True
 
-    def __init__(self, endpoint_url: str, context: TrustedExecutionTransportContext):
+    def __init__(
+        self,
+        endpoint_url: str,
+        context: TrustedExecutionTransportContext,
+        propagation_state: dict[str, bool] | None = None,
+    ):
         self._endpoint = urlsplit(endpoint_url)
         self._context = context
+        self._propagation_state = propagation_state
 
     async def async_auth_flow(self, request: Any):
         if (
@@ -185,6 +206,8 @@ class _ExecutionGrantAuth(_HTTPX2AuthBase):
             if matches:
                 for name, value in self._context.request_headers().items():
                     request.headers[name] = value
+                if self._propagation_state is not None:
+                    self._propagation_state["grant_header_propagated"] = True
         yield request
 
 
@@ -365,6 +388,7 @@ class MCPClient:
         user_token: str,
         *,
         execution_context: TrustedExecutionTransportContext | None = None,
+        propagation_state: dict[str, bool] | None = None,
     ) -> AsyncIterator[Any]:
         _validate_token(user_token)
         try:
@@ -384,7 +408,11 @@ class MCPClient:
             http_client = httpx2.AsyncClient(
                 headers=headers,
                 timeout=timeout,
-                auth=_ExecutionGrantAuth(self.server_url, execution_context),
+                auth=_ExecutionGrantAuth(
+                    self.server_url,
+                    execution_context,
+                    propagation_state,
+                ),
                 event_hooks={"response": [_reject_sensitive_redirect]},
             )
         else:
@@ -453,9 +481,26 @@ class MCPClient:
                 raise MCPToolValidationError("Execution transport target does not match tool.")
             if not hmac.compare_digest(user_token, execution_context.delegated_mcp_credential):
                 raise MCPAuthenticationError("Execution transport credential does not match MCP access.")
-        tools = await self.discover_tools(user_token=user_token)
+        propagation_state = (
+            {"grant_header_propagated": False}
+            if execution_context is not None
+            else None
+        )
+        try:
+            tools = await self.discover_tools(user_token=user_token)
+        except MCPClientError as exc:
+            exc.diagnostic_category = "tool_discovery_failed"
+            exc.grant_header_propagated = False if execution_context is not None else None
+            exc.execution_endpoint_reached = False if execution_context is not None else None
+            raise
         tool = next(item for item in tools if item.name == tool_name)
-        _validate_arguments(tool, arguments)
+        try:
+            _validate_arguments(tool, arguments)
+        except MCPClientError as exc:
+            exc.diagnostic_category = "tool_contract_failed"
+            exc.grant_header_propagated = False if execution_context is not None else None
+            exc.execution_endpoint_reached = False if execution_context is not None else None
+            raise
         try:
             if execution_context is None:
                 session_context = self._session(user_token)
@@ -463,19 +508,100 @@ class MCPClient:
                 session_context = self._session(
                     user_token,
                     execution_context=execution_context,
+                    propagation_state=propagation_state,
                 )
             async with session_context as session:
                 result = await asyncio.wait_for(
                     session.call_tool(tool_name, arguments), timeout=self.timeout_seconds
                 )
-        except MCPClientError:
+        except MCPClientError as exc:
+            if execution_context is not None:
+                exc.diagnostic_category = "mcp_tool_call_failed"
+                exc.grant_header_propagated = bool(
+                    propagation_state and propagation_state.get("grant_header_propagated")
+                )
+                exc.execution_endpoint_reached = None
             raise
         except Exception as exc:
-            raise MCPToolExecutionError("MCP tool invocation failed.") from None
+            raise MCPToolExecutionError(
+                "MCP tool invocation failed.",
+                diagnostic_category=(
+                    "mcp_tool_call_failed" if execution_context is not None else None
+                ),
+                grant_header_propagated=bool(
+                    propagation_state and propagation_state.get("grant_header_propagated")
+                ) if execution_context is not None else None,
+                execution_endpoint_reached=None,
+            ) from None
         if getattr(result, "isError", False):
-            raise MCPToolExecutionError("MCP tool returned an execution error.")
+            raise MCPToolExecutionError(
+                "MCP tool returned an execution error.",
+                diagnostic_category=(
+                    "mcp_tool_result_error" if execution_context is not None else None
+                ),
+                grant_header_propagated=bool(
+                    propagation_state and propagation_state.get("grant_header_propagated")
+                ) if execution_context is not None else None,
+                execution_endpoint_reached=None,
+            )
         structured = getattr(result, "structuredContent", None)
         if structured is not None:
+            if execution_context is not None and isinstance(structured, dict):
+                error = structured.get("error")
+                if structured.get("ok") is False and isinstance(error, dict):
+                    error_code = error.get("code")
+                    if not isinstance(error_code, str) or re.fullmatch(
+                        r"[a-z][a-z0-9_]{0,63}", error_code
+                    ) is None:
+                        error_code = None
+                    raw_status = error.get("status_code")
+                    error_status = (
+                        raw_status
+                        if isinstance(raw_status, int)
+                        and not isinstance(raw_status, bool)
+                        and 100 <= raw_status <= 599
+                        else None
+                    )
+                    raise MCPToolExecutionError(
+                        "MCP tool returned an execution error.",
+                        status_code=error_status,
+                        diagnostic_category="mcp_tool_result_error",
+                        tool_error_code=error_code,
+                        grant_header_propagated=bool(
+                            propagation_state
+                            and propagation_state.get("grant_header_propagated")
+                        ),
+                        callback_available=(
+                            False
+                            if error_code == "application_confirmation_required"
+                            else True
+                            if error_code in {
+                                "authorized_action_mismatch",
+                                "backend_execution_rejected",
+                                "backend_redirect_rejected",
+                                "backend_timeout",
+                                "backend_unavailable",
+                                "insecure_execution_origin",
+                                "invalid_backend_response",
+                                "invalid_execution_context",
+                            }
+                            else None
+                        ),
+                        execution_endpoint_reached=(
+                            True
+                            if error_code == "backend_execution_rejected"
+                            else False
+                            if error_code in {
+                                "application_confirmation_required",
+                                "authorized_action_mismatch",
+                                "insecure_execution_origin",
+                                "invalid_execution_context",
+                                "backend_unavailable",
+                                "backend_rejected_request",
+                            }
+                            else None
+                        ),
+                    )
             return structured
         content = getattr(result, "content", None)
         if not isinstance(content, list):

@@ -2711,6 +2711,40 @@ def test_confirm_via_mcp_revokes_unused_grant_after_dispatch_failure():
 
 
 @pytest.mark.django_db
+def test_confirm_via_mcp_logs_only_sanitized_structured_tool_failure(caplog):
+    user = make_user("confirm-via-mcp-sanitized-error")
+    conversation = Conversation.objects.create(user=user, title="Structured tool error")
+    add_cart_item(user)
+    action = create_order_placement_pending_action(user, conversation)
+    client, _application_token = authenticated_client(user)
+    mcp, _mcp_token = _mcp_application_dispatcher(user, conversation, action)
+    mcp.call_tool = AsyncMock(
+        return_value={
+            "ok": False,
+            "error": {
+                "code": "application_confirmation_required",
+                "message": "synthetic-sensitive-tool-message",
+            },
+        }
+    )
+
+    with patch("conversations.views.MCPClient", return_value=mcp):
+        response = client.post(via_mcp_url(conversation, action), {}, format="json")
+
+    assert response.status_code == 409
+    assert "category=mcp_tool_result_error" in caplog.text
+    assert "tool=place_order" in caplog.text
+    assert "callback_available=False" in caplog.text
+    assert "execution_endpoint_reached=False" in caplog.text
+    assert "tool_error_code=application_confirmation_required" in caplog.text
+    assert "synthetic-sensitive-tool-message" not in caplog.text
+    action.refresh_from_db()
+    assert action.status == PendingAction.Status.INVALIDATED
+    assert action.execution_grant_consumed_at is None
+    assert Order.objects.count() == 0
+
+
+@pytest.mark.django_db
 def test_safe_mcp_preview_returns_no_confirmation_and_legacy_mutations_are_blocked():
     user = make_user("safe-mcp-preview")
     add_cart_item(user)
@@ -2792,12 +2826,18 @@ def test_confirm_via_mcp_requires_application_purpose_empty_body_and_owned_actio
 
 
 @pytest.mark.django_db(transaction=True)
+@override_settings(
+    DJANGO_ENV="production",
+    ALLOWED_HOSTS=["testserver", "django", "localhost", "127.0.0.1"],
+)
 def test_application_confirmation_runs_through_real_mcp_asgi_to_django_execution_api(
     monkeypatch,
 ):
     import httpx
     import httpx2
 
+    monkeypatch.setenv("MCP_PUBLIC_URL", "https://mcp.example.test/mcp")
+    monkeypatch.setenv("MCP_INTERNAL_HOST", "mcp:8001")
     mcp_root = Path(__file__).resolve().parents[2] / "mcp-server"
     monkeypatch.syspath_prepend(str(mcp_root))
     spec = importlib.util.spec_from_file_location(
@@ -2823,22 +2863,24 @@ def test_application_confirmation_runs_through_real_mcp_asgi_to_django_execution
     delegated_token = str(delegated)
 
     mcp_app = module.create_app(
-        django_api_base_url="http://127.0.0.1:8000",
+        django_api_base_url="http://django:8000",
         verifier_client=httpx.AsyncClient(
             transport=httpx.ASGITransport(app=django_application),
-            base_url="http://127.0.0.1:8000",
+            base_url="http://django:8000",
         ),
         commerce_client=httpx.AsyncClient(
             transport=httpx.ASGITransport(app=django_application),
-            base_url="http://127.0.0.1:8000",
+            base_url="http://django:8000",
         ),
     )
 
     original_async_client = httpx2.AsyncClient
 
+    monkeypatch.setenv("MCP_SERVER_URL", "http://mcp:8001/mcp")
+
     def mcp_asgi_client(*args, **kwargs):
         kwargs["transport"] = httpx2.ASGITransport(app=mcp_app)
-        kwargs["base_url"] = "http://127.0.0.1:8001"
+        kwargs["base_url"] = "http://mcp:8001"
         return original_async_client(*args, **kwargs)
 
     monkeypatch.setattr(httpx2, "AsyncClient", mcp_asgi_client)
@@ -2865,6 +2907,92 @@ def test_application_confirmation_runs_through_real_mcp_asgi_to_django_execution
     assert Order.objects.count() == 1
     assert OrderConfirmation.objects.get(user=user).consumed_at is not None
     assert CartItem.objects.filter(cart__user=user).count() == 0
+    assert application_token not in str(response.data)
+    assert delegated_token not in str(response.data)
+
+
+@pytest.mark.django_db(transaction=True)
+@override_settings(
+    DJANGO_ENV="production",
+    ALLOWED_HOSTS=["testserver", "django", "localhost", "127.0.0.1"],
+)
+def test_application_cancellation_runs_through_real_mcp_asgi_to_django_execution_api(
+    monkeypatch,
+):
+    import httpx
+    import httpx2
+
+    monkeypatch.setenv("MCP_PUBLIC_URL", "https://mcp.example.test/mcp")
+    monkeypatch.setenv("MCP_INTERNAL_HOST", "mcp:8001")
+    mcp_root = Path(__file__).resolve().parents[2] / "mcp-server"
+    monkeypatch.syspath_prepend(str(mcp_root))
+    spec = importlib.util.spec_from_file_location(
+        "twiggy_mcp_server_cancel_e2e", mcp_root / "server.py"
+    )
+    module = importlib.util.module_from_spec(spec)
+    assert spec.loader is not None
+    spec.loader.exec_module(module)
+
+    from config.asgi import application as django_application
+    from genie.mcp_client import MCPClient
+
+    user = make_user("real-mcp-cancel-e2e")
+    conversation = Conversation.objects.create(user=user, title="Real cancellation transport")
+    order = make_api_order(user, Order.Status.ACCEPTED)
+    action = create_order_cancellation_pending_action(user, conversation, order)
+    application_client, application_token = authenticated_client(user)
+    parent_expiry = AccessToken(application_token)["exp"]
+    delegated = AccessToken.for_user(user)
+    delegated["credential_purpose"] = "mcp"
+    delegated[MCP_SCOPES_CLAIM] = sorted(MCP_DELEGATED_SCOPES)
+    delegated["exp"] = parent_expiry - 30
+    delegated_token = str(delegated)
+
+    mcp_app = module.create_app(
+        django_api_base_url="http://django:8000",
+        verifier_client=httpx.AsyncClient(
+            transport=httpx.ASGITransport(app=django_application),
+            base_url="http://django:8000",
+        ),
+        commerce_client=httpx.AsyncClient(
+            transport=httpx.ASGITransport(app=django_application),
+            base_url="http://django:8000",
+        ),
+    )
+
+    original_async_client = httpx2.AsyncClient
+
+    monkeypatch.setenv("MCP_SERVER_URL", "http://mcp:8001/mcp")
+
+    def mcp_asgi_client(*args, **kwargs):
+        kwargs["transport"] = httpx2.ASGITransport(app=mcp_app)
+        kwargs["base_url"] = "http://mcp:8001"
+        return original_async_client(*args, **kwargs)
+
+    monkeypatch.setattr(httpx2, "AsyncClient", mcp_asgi_client)
+    monkeypatch.setattr(MCPClient, "get_delegated_token", AsyncMock(return_value=delegated_token))
+    errors = []
+    original_call_tool = MCPClient.call_tool
+
+    async def capture_call_error(self, **kwargs):
+        try:
+            async with mcp_app.router.lifespan_context(mcp_app):
+                return await original_call_tool(self, **kwargs)
+        except Exception as exc:
+            errors.append((type(exc).__name__, str(exc)))
+            raise
+
+    monkeypatch.setattr(MCPClient, "call_tool", capture_call_error)
+
+    response = application_client.post(via_mcp_url(conversation, action), {}, format="json")
+
+    assert response.status_code == 200, (response.data, errors)
+    action.refresh_from_db()
+    order.refresh_from_db()
+    assert action.status == PendingAction.Status.COMPLETED
+    assert action.execution_grant_consumed_at is not None
+    assert order.status == Order.Status.CANCELLED
+    assert Order.objects.filter(user=user).count() == 1
     assert application_token not in str(response.data)
     assert delegated_token not in str(response.data)
 

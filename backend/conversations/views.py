@@ -33,8 +33,14 @@ from accounts.authentication import (
     MCPExecutionPermission,
 )
 from genie.agent import AgentProgressEvent, MAX_HISTORY_MESSAGES, AgentOutcome, run_agent
-from genie.diagnostics import log_failure, request_correlation_id, safe_http_status
-from genie.mcp_client import MCPClient, TrustedExecutionTransportContext
+from genie.diagnostics import (
+    log_failure,
+    log_mcp_execution_failure,
+    request_correlation_id,
+    safe_error_type,
+    safe_http_status,
+)
+from genie.mcp_client import MCPClient, MCPClientError, TrustedExecutionTransportContext
 from genie.preferences import build_order_preference_memory
 
 from conversations.models import Conversation, Message, PendingAction
@@ -592,16 +598,81 @@ class OrderConfirmationViaMCPView(APIView):
                 {"detail": "The action could not be safely dispatched."},
                 status=status.HTTP_503_SERVICE_UNAVAILABLE,
             )
+        dispatch_error = None
+        dispatch_failure_logged = False
+        dispatch_request_id = request_correlation_id(request)
         try:
             # Do not retry. A lost response is resolved from Django state below.
-            async_to_sync(mcp.call_tool)(
+            tool_result = async_to_sync(mcp.call_tool)(
                 tool_name=operation,
                 arguments=arguments,
                 user_token=delegated_token,
                 execution_context=transport,
             )
-        except Exception:
-            pass
+            if isinstance(tool_result, dict) and tool_result.get("ok") is False:
+                error = tool_result.get("error")
+                error_code = error.get("code") if isinstance(error, dict) else None
+                tool_status = error.get("status_code") if isinstance(error, dict) else None
+                callback_available = (
+                    False if error_code == "application_confirmation_required"
+                    else True if error_code in {
+                        "authorized_action_mismatch",
+                        "backend_execution_rejected",
+                    }
+                    else None
+                )
+                execution_reached = (
+                    True if error_code == "backend_execution_rejected"
+                    else False if error_code in {
+                        "application_confirmation_required",
+                        "authorized_action_mismatch",
+                        "backend_rejected_request",
+                    }
+                    else None
+                )
+                log_mcp_execution_failure(
+                    request_id=dispatch_request_id,
+                    category="mcp_tool_result_error",
+                    tool=operation,
+                    grant_header_propagated=None,
+                    callback_available=callback_available,
+                    execution_endpoint_reached=execution_reached,
+                    tool_error_code=error_code if isinstance(error_code, str) else None,
+                    http_status=tool_status if isinstance(tool_status, int) else None,
+                    error_type=None,
+                )
+                dispatch_failure_logged = True
+        except Exception as exc:
+            dispatch_error = exc
+            dispatch_failure_logged = True
+            log_mcp_execution_failure(
+                request_id=dispatch_request_id,
+                category=(
+                    exc.diagnostic_category
+                    if isinstance(exc, MCPClientError)
+                    and isinstance(exc.diagnostic_category, str)
+                    else "mcp_tool_call_failed"
+                ),
+                tool=operation,
+                grant_header_propagated=(
+                    exc.grant_header_propagated
+                    if isinstance(exc, MCPClientError)
+                    else None
+                ),
+                callback_available=(
+                    exc.callback_available if isinstance(exc, MCPClientError) else None
+                ),
+                execution_endpoint_reached=(
+                    exc.execution_endpoint_reached
+                    if isinstance(exc, MCPClientError)
+                    else None
+                ),
+                tool_error_code=(
+                    exc.tool_error_code if isinstance(exc, MCPClientError) else None
+                ),
+                http_status=safe_http_status(exc),
+                error_type=safe_error_type(exc),
+            )
 
         try:
             action = _fresh_action(request.user, conversation, issued.pending_action.pk)
@@ -630,7 +701,17 @@ class OrderConfirmationViaMCPView(APIView):
                         status=status.HTTP_503_SERVICE_UNAVAILABLE,
                     )
             if action.status != PendingAction.Status.COMPLETED:
-                return Response(
+                if not dispatch_failure_logged:
+                    log_mcp_execution_failure(
+                        request_id=dispatch_request_id,
+                        category="execution_not_completed",
+                        tool=operation,
+                        grant_header_propagated=None,
+                        callback_available=None,
+                        execution_endpoint_reached=None,
+                        error_type=None,
+                    )
+                response = Response(
                     {"detail": "The action did not complete. Review it and confirm again."},
                     status=(
                         status.HTTP_503_SERVICE_UNAVAILABLE
@@ -638,6 +719,8 @@ class OrderConfirmationViaMCPView(APIView):
                         else status.HTTP_409_CONFLICT
                     ),
                 )
+                response["X-Request-ID"] = dispatch_request_id
+                return response
 
         order = action.result_order if operation == "place_order" else action.target_order
         if order is None:

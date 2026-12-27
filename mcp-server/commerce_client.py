@@ -49,6 +49,16 @@ class DjangoCommerceClient:
                 "Django execution endpoint origin is invalid or insecure.",
             ) from None
 
+        # The production Compose network is private, so permit only its exact
+        # Django service endpoint in addition to loopback HTTP origins.
+        loopback_http = hostname is not None and hostname.lower() in {
+            "localhost",
+            "127.0.0.1",
+            "::1",
+        }
+        compose_django_http = (
+            hostname is not None and hostname.lower() == "django" and _port == 8000
+        )
         if (
             parsed.scheme.lower() not in {"http", "https"}
             or not parsed.netloc
@@ -60,7 +70,7 @@ class DjangoCommerceClient:
             or parsed.netloc.endswith(":")
             or (
                 parsed.scheme.lower() == "http"
-                and hostname.lower() not in {"localhost", "127.0.0.1", "::1"}
+                and not (loopback_http or compose_django_http)
             )
         ):
             raise CommerceAPIError(

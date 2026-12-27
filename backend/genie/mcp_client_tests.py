@@ -401,8 +401,15 @@ class MCPClientTests(SimpleTestCase):
             return normalized_fake_tools()
 
         @asynccontextmanager
-        async def session_context(user_token, *, execution_context=None):
+        async def session_context(
+            user_token,
+            *,
+            execution_context=None,
+            propagation_state=None,
+        ):
             sent.append((user_token, execution_context))
+            if propagation_state is not None:
+                propagation_state["grant_header_propagated"] = True
             yield session
 
         client.discover_tools = discovery
@@ -452,6 +459,115 @@ class MCPClientTests(SimpleTestCase):
                 )
             )
 
+    def test_structured_mcp_tool_error_exposes_only_safe_execution_diagnostics(self):
+        client = MCPClient()
+        context = TrustedExecutionTransportContext(
+            execution_grant="g" * 43,
+            delegated_mcp_credential="delegated-mcp-token",
+            conversation_id=17,
+            pending_action_id=29,
+            operation="place_order",
+        )
+        session = SimpleNamespace(
+            call_tool=AsyncMock(
+                return_value=SimpleNamespace(
+                    isError=False,
+                    structuredContent={
+                        "ok": False,
+                        "error": {
+                            "code": "application_confirmation_required",
+                            "message": "do-not-log-this-message",
+                        },
+                    },
+                )
+            ),
+        )
+
+        async def discovery(*, user_token):
+            return normalized_fake_tools()
+
+        @asynccontextmanager
+        async def session_context(
+            user_token,
+            *,
+            execution_context=None,
+            propagation_state=None,
+        ):
+            self.assertEqual(user_token, "delegated-mcp-token")
+            self.assertIs(execution_context, context)
+            propagation_state["grant_header_propagated"] = True
+            yield session
+
+        client.discover_tools = discovery
+        client._session = session_context
+        with self.assertRaises(MCPToolExecutionError) as caught:
+            asyncio.run(
+                client.call_tool(
+                    tool_name="place_order",
+                    arguments={"confirmation_id": "pending-action:17:29"},
+                    user_token="delegated-mcp-token",
+                    execution_context=context,
+                )
+            )
+
+        self.assertEqual(caught.exception.diagnostic_category, "mcp_tool_result_error")
+        self.assertEqual(caught.exception.tool_error_code, "application_confirmation_required")
+        self.assertTrue(caught.exception.grant_header_propagated)
+        self.assertFalse(caught.exception.callback_available)
+        self.assertFalse(caught.exception.execution_endpoint_reached)
+        self.assertNotIn("do-not-log-this-message", str(caught.exception))
+
+    def test_insecure_compose_origin_reports_callback_but_not_backend_execution(self):
+        client = MCPClient()
+        context = TrustedExecutionTransportContext(
+            execution_grant="g" * 43,
+            delegated_mcp_credential="delegated-mcp-token",
+            conversation_id=17,
+            pending_action_id=29,
+            operation="place_order",
+        )
+        session = SimpleNamespace(
+            call_tool=AsyncMock(
+                return_value=SimpleNamespace(
+                    isError=False,
+                    structuredContent={
+                        "ok": False,
+                        "error": {"code": "insecure_execution_origin"},
+                    },
+                )
+            ),
+        )
+
+        async def discovery(*, user_token):
+            return normalized_fake_tools()
+
+        @asynccontextmanager
+        async def session_context(
+            user_token,
+            *,
+            execution_context=None,
+            propagation_state=None,
+        ):
+            propagation_state["grant_header_propagated"] = True
+            yield session
+
+        client.discover_tools = discovery
+        client._session = session_context
+        with self.assertRaises(MCPToolExecutionError) as caught:
+            asyncio.run(
+                client.call_tool(
+                    tool_name="place_order",
+                    arguments={"confirmation_id": "pending-action:17:29"},
+                    user_token="delegated-mcp-token",
+                    execution_context=context,
+                )
+            )
+
+        self.assertEqual(caught.exception.tool_error_code, "insecure_execution_origin")
+        self.assertTrue(caught.exception.grant_header_propagated)
+        self.assertTrue(caught.exception.callback_available)
+        self.assertFalse(caught.exception.execution_endpoint_reached)
+
     def test_grant_contexts_are_isolated_across_concurrent_calls(self):
         client = MCPClient()
         sent_headers = []
@@ -468,7 +584,12 @@ class MCPClientTests(SimpleTestCase):
                 return SimpleNamespace(isError=False, structuredContent={"ok": True})
 
         @asynccontextmanager
-        async def session_context(_user_token, *, execution_context=None):
+        async def session_context(
+            _user_token,
+            *,
+            execution_context=None,
+            propagation_state=None,
+        ):
             self.assertIsNotNone(execution_context)
             yield DummySession(execution_context)
 
@@ -525,6 +646,7 @@ class MCPClientTests(SimpleTestCase):
             target_order_id=96,
         )
         seen = []
+        propagation_state = {"grant_header_propagated": False}
 
         async def handler(request):
             seen.append((request.url.path, request.headers.get("x-twiggy-execution-grant")))
@@ -534,7 +656,11 @@ class MCPClientTests(SimpleTestCase):
             async with httpx2.AsyncClient(
                 transport=httpx2.MockTransport(handler),
                 base_url="http://127.0.0.1:8001",
-                auth=_ExecutionGrantAuth("http://127.0.0.1:8001/mcp", context),
+                auth=_ExecutionGrantAuth(
+                    "http://127.0.0.1:8001/mcp",
+                    context,
+                    propagation_state,
+                ),
                 headers={"Authorization": "Bearer delegated-mcp-token"},
             ) as client:
                 await client.post("/mcp", json={"method": "initialize", "params": {}})
@@ -564,6 +690,7 @@ class MCPClientTests(SimpleTestCase):
                 ("/mcp", None),
             ],
         )
+        self.assertTrue(propagation_state["grant_header_propagated"])
 
     def test_sensitive_execution_redirect_is_rejected_before_any_second_request(self):
         import httpx2
