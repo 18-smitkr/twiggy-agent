@@ -30,6 +30,53 @@
 
 .tracking-line{background:#78a37d!important;transform:scaleX(0);transform-origin:left center}
 
+/* Mobile-first authentication surfaces */
+.auth-shell{min-height:100vh;min-height:100svh;min-height:100dvh;grid-template-columns:minmax(0,1fr);overflow-x:hidden;overflow-x:clip}
+.auth-art{display:none}
+.auth-form-side{display:flex;align-items:center;justify-content:center;min-width:0;min-height:100vh;min-height:100svh;min-height:100dvh;padding:max(24px,env(safe-area-inset-top)) max(20px,env(safe-area-inset-right)) max(24px,env(safe-area-inset-bottom)) max(20px,env(safe-area-inset-left))}
+.auth-form-wrap{width:min(100%,420px);min-width:0}
+.auth-mobile-brand{display:inline-flex;margin-bottom:30px;color:#34352e}
+.auth-form-wrap h2{font-size:clamp(25px,7vw,30px);line-height:1.18;letter-spacing:-1.15px}
+.auth-form-wrap>p{font-size:13px;line-height:1.55;margin-bottom:24px}
+.form-stack{gap:17px}
+.form-stack label{min-width:0;gap:8px;font-size:12px}
+.form-stack .auth-field{display:grid;min-width:0;gap:8px;color:#5c5c54;font-size:12px;font-weight:600}
+.form-stack input,.form-stack select{width:100%;min-width:0;height:50px;padding:0 14px;font-size:16px}
+.password-input-wrap{position:relative;display:flex;align-items:center;width:100%;min-width:0}
+.password-input-wrap .password-input{padding-right:52px}
+.password-toggle{position:absolute;right:3px;top:50%;width:44px;height:44px;transform:translateY(-50%);display:grid;place-items:center;border:0;border-radius:9px;background:transparent;color:#77776e;touch-action:manipulation}
+.password-toggle:hover{background:#f4f2ec;color:var(--orange-dark)}
+.password-toggle:focus-visible{outline:3px solid #f6a27f;outline-offset:1px}
+.field-error{color:#b64728;font-size:12px;font-weight:500;line-height:1.4}
+.form-stack>.primary-btn{min-height:50px;font-size:13px}
+.auth-switch{margin:20px 0;font-size:12px;line-height:1.5}
+.secure-note{font-size:11px}
+
+@media(min-width:701px){
+  .auth-shell{grid-template-columns:minmax(320px,.94fr) 1.06fr;overflow:clip}
+  .auth-art{display:block;min-height:100vh;min-height:100svh;padding:35px 7vw 36px}
+  .auth-form-side{display:grid;place-items:center;min-height:100vh;min-height:100svh;min-height:100dvh;padding:45px 32px}
+  .auth-mobile-brand{display:none}
+  .auth-form-wrap{width:min(100%,385px)}
+  .auth-form-wrap h2{font-size:29px;letter-spacing:-1.25px}
+  .auth-form-wrap>p{font-size:12px;margin-bottom:29px}
+  .form-stack{gap:15px}
+  .form-stack label{gap:7px;font-size:11px}
+  .form-stack .auth-field{gap:7px;font-size:11px}
+  .form-stack input,.form-stack select{height:43px;padding:0 12px;font-size:12px}
+  .password-input-wrap .password-input{padding-right:48px}
+  .password-toggle{width:40px;height:40px}
+  .form-stack>.primary-btn{min-height:44px;font-size:12px}
+  .auth-switch{margin:23px 0;font-size:11px}
+  .secure-note{font-size:10px}
+}
+
+@media(max-width:380px){
+  .auth-form-side{padding-left:max(17px,env(safe-area-inset-left));padding-right:max(17px,env(safe-area-inset-right))}
+  .auth-mobile-brand{margin-bottom:24px}
+  .form-stack{gap:14px}
+}
+
 /* Shared workspace viewport sizing and independent scroll regions */
 .workspace {
   grid-template-rows: minmax(0, 1fr);
@@ -201,4 +248,29 @@
 @media (max-width: 700px) {
   .dietary-filter-control { width: 158px; }
   .dietary-restriction { align-items: flex-start; flex-direction: column; gap: 5px; }
+}
+
+/* Food-first authentication art */
+.auth-art{background-color:#382819;background-image:url('/auth-food-hero.jpg');background-position:center;background-size:cover}
+.auth-art::before{inset:0;left:0;bottom:0;width:auto;height:auto;border:0;border-radius:0;background:linear-gradient(90deg,rgba(35,31,25,.76),rgba(35,31,25,.42) 62%,rgba(35,31,25,.15))}
+.auth-art::after{display:none}
+.auth-copy{margin-top:clamp(75px,13vh,145px)}
+.auth-copy h1{max-width:580px;font-size:clamp(43px,5.2vw,70px);letter-spacing:-3.2px}
+.auth-copy p{max-width:380px;color:#f0e8dc;font-size:16px;line-height:1.65}
+.art-orbit{display:none}
+
+@media(min-width:701px){
+  .auth-shell{background:#fffefa}
+  .auth-form-side{background:#fffefa}
+  .auth-mobile-tagline{display:none}
+  .auth-form-wrap{padding:0;border:0;border-radius:0;background:transparent;box-shadow:none;backdrop-filter:none}
+}
+
+@media(max-width:700px){
+  .auth-shell{background-color:#3a2b20;background-image:linear-gradient(180deg,rgba(35,29,23,.45),rgba(35,29,23,.60)),url('/auth-food-hero.jpg');background-position:center;background-size:cover}
+  .auth-form-side{background:linear-gradient(180deg,rgba(41,32,24,.12),rgba(41,32,24,.28))}
+  .auth-form-wrap{padding:clamp(23px,6vw,34px);border:1px solid rgba(255,255,255,.72);border-radius:22px;background:rgba(255,254,250,.97);box-shadow:0 22px 60px rgba(24,18,12,.24);backdrop-filter:blur(10px)}
+  .auth-mobile-tagline{margin:0 0 23px;color:#787269;font-size:13px;line-height:1.5}
+  .auth-copy{margin-top:40px}
+  .auth-copy p{font-size:14px}
 }

@@ -4,7 +4,7 @@ import { Link, Navigate, Route, Routes, useNavigate } from 'react-router-dom'
 import { useQuery, useQueryClient } from '@tanstack/react-query'
 import { useGSAP } from '@gsap/react'
 import gsap from 'gsap'
-import { ArrowLeft, ArrowRight, Check, CheckCircle2, ChefHat, ChevronDown, CircleHelp, Clock3, Compass, LogOut, MapPin, Menu, MessageCircle, Minus, Plus, Send, Settings2, ShoppingBag, Sparkles, UtensilsCrossed, X } from 'lucide-react'
+import { ArrowLeft, ArrowRight, Check, CheckCircle2, ChefHat, ChevronDown, CircleHelp, Clock3, Compass, Eye, EyeOff, LogOut, MapPin, Menu, MessageCircle, Minus, Plus, Send, Settings2, ShoppingBag, Sparkles, UtensilsCrossed, X } from 'lucide-react'
 import { API_BASE, api, post, patch, del, refreshAccess, tokens, type CancellationPreview, type Cart, type Conversation, type Dish, type Message, type Order, type Preview, type Profile, type Restaurant } from './api'
 import { SafeMarkdown } from './SafeMarkdown'
 import { cartReviewState } from './cartReview.js'
@@ -41,7 +41,24 @@ function AuthPage({ register = false, onAuth }: { register?: boolean; onAuth: ()
   const [error, setError] = useState('')
   const [fieldErrors, setFieldErrors] = useState<Record<string, string>>({})
   const [busy, setBusy] = useState(false)
+  const [showPassword, setShowPassword] = useState(false)
+  const authRoot = useRef<HTMLElement>(null)
   const navigate = useNavigate()
+  useGSAP(() => {
+    const root = authRoot.current
+    if (!root || window.matchMedia('(prefers-reduced-motion: reduce)').matches) return
+    const formCard = root.querySelector<HTMLElement>('.auth-form-wrap')
+    const heroCopy = root.querySelector<HTMLElement>('.auth-copy')
+    const context = gsap.context(() => {
+      if (heroCopy?.getClientRects().length) {
+        gsap.fromTo(heroCopy, { opacity: 0, y: 12 }, { opacity: 1, y: 0, duration: 0.42, ease: 'power2.out' })
+      }
+      if (formCard) {
+        gsap.fromTo(formCard, { opacity: 0, y: 10 }, { opacity: 1, y: 0, duration: 0.38, delay: 0.06, ease: 'power2.out' })
+      }
+    }, root)
+    return () => context.revert()
+  }, { scope: authRoot })
   function clearFieldError(field: string) {
     setFieldErrors(current => {
       if (!current[field]) return current
@@ -65,7 +82,75 @@ function AuthPage({ register = false, onAuth }: { register?: boolean; onAuth: ()
       } else setError(errorText(err))
     } finally { setBusy(false) }
   }
-  return <main className="auth-shell"><div className="auth-art"><Link to="/login" className="brand"><span className="brand-mark"><Sparkles size={21} /></span><span>twiggy<span className="brand-light"> genie</span></span></Link><div className="auth-copy"><span className="eyebrow light">A LITTLE MAGIC, EVERY MEAL</span><h1>Good food<br />finds its way<br /><em>to you.</em></h1><p>Tell us what you’re craving. We’ll take it from there.</p><div className="art-orbit"><span>✳</span><div className="orb orb-one">🥗</div><div className="orb orb-two">🍜</div><div className="orb orb-three">🥟</div></div></div><span className="art-caption">Thoughtful picks, made just for you.</span></div><div className="auth-form-side"><div className="auth-form-wrap"><span className="eyebrow">YOUR TABLE IS WAITING</span><h2>{register ? 'Let’s get to know you.' : 'Welcome back.'}</h2><p className="muted">{register ? 'Create an account to start discovering.' : 'Sign in and let’s find something lovely.'}</p><form onSubmit={submit} className="form-stack">{register && <><label>Your name<input name="first_name" autoComplete="given-name" placeholder="First name" aria-invalid={Boolean(fieldErrors.first_name)} aria-describedby={fieldErrors.first_name ? "register-first_name-error" : undefined} onChange={() => clearFieldError("first_name")} />{fieldErrors.first_name && <small id="register-first_name-error" className="field-error" role="alert">{fieldErrors.first_name}</small>}</label><label>Email<input name="email" type="email" required autoComplete="email" placeholder="you@example.com" aria-invalid={Boolean(fieldErrors.email)} aria-describedby={fieldErrors.email ? "register-email-error" : undefined} onChange={() => clearFieldError("email")} />{fieldErrors.email && <small id="register-email-error" className="field-error" role="alert">{fieldErrors.email}</small>}</label><label>City<input name="city" placeholder="Where are you ordering?" aria-invalid={Boolean(fieldErrors.city)} aria-describedby={fieldErrors.city ? "register-city-error" : undefined} onChange={() => clearFieldError("city")} />{fieldErrors.city && <small id="register-city-error" className="field-error" role="alert">{fieldErrors.city}</small>}</label></>}<label>Username<input name="username" required autoComplete="username" placeholder="Your username" aria-invalid={Boolean(fieldErrors.username)} aria-describedby={fieldErrors.username ? "register-username-error" : undefined} onChange={() => clearFieldError("username")} />{fieldErrors.username && <small id="register-username-error" className="field-error" role="alert">{fieldErrors.username}</small>}</label><label>Password<input name="password" type="password" required minLength={8} autoComplete={register ? 'new-password' : 'current-password'} placeholder="At least 8 characters" aria-invalid={Boolean(fieldErrors.password)} aria-describedby={fieldErrors.password ? "register-password-error" : undefined} onChange={() => clearFieldError("password")} />{fieldErrors.password && <small id="register-password-error" className="field-error" role="alert">{fieldErrors.password}</small>}</label>{register && <label>Dietary preference<select name="diet" defaultValue="veg" aria-invalid={Boolean(fieldErrors.diet)} aria-describedby={fieldErrors.diet ? "register-diet-error" : undefined} onChange={() => clearFieldError("diet")}><option value="veg">Vegetarian</option><option value="jain">Jain</option><option value="eggetarian">Eggetarian</option><option value="nonveg">Non-vegetarian</option></select>{fieldErrors.diet && <small id="register-diet-error" className="field-error" role="alert">{fieldErrors.diet}</small>}</label>}{error && <p className="form-error" role="alert">{error}</p>}<button className="primary-btn wide" disabled={busy}>{busy ? 'One moment…' : register ? 'Create account' : 'Sign in'}<ArrowRight size={17} /></button></form><p className="auth-switch">{register ? 'Already have an account?' : 'New to Twiggy?'} <Link to={register ? '/login' : '/register'}>{register ? 'Sign in' : 'Create an account'}</Link></p><span className="secure-note"><CheckCircle2 size={14} /> Your details stay private and secure</span></div></div></main>
+  return (
+    <main className="auth-shell" ref={authRoot}>
+      <div className="auth-art">
+        <Link to="/login" className="brand">
+          <span className="brand-mark"><Sparkles size={21} /></span>
+          <span>twiggy<span className="brand-light"> genie</span></span>
+        </Link>
+        <div className="auth-copy">
+          <span className="eyebrow light">A LITTLE MAGIC, EVERY MEAL</span>
+          <h1>Good food<br />finds its way<br /><em>to you.</em></h1>
+          <p>Your cravings. One conversation away.</p>
+          <div className="art-orbit"><span>✳</span><div className="orb orb-one">🥗</div><div className="orb orb-two">🍜</div><div className="orb orb-three">🥟</div></div>
+        </div>
+        <span className="art-caption">Thoughtful picks, made just for you.</span>
+      </div>
+      <div className="auth-form-side">
+        <div className="auth-form-wrap">
+          <Link to="/login" className="brand auth-mobile-brand">
+            <span className="brand-mark"><Sparkles size={19} /></span>
+            <span>twiggy<span className="brand-light"> genie</span></span>
+          </Link>
+          <p className="auth-mobile-tagline">Your cravings. One conversation away.</p>
+          <span className="eyebrow">YOUR TABLE IS WAITING</span>
+          <h2>{register ? 'Let’s get to know you.' : 'Welcome back.'}</h2>
+          <p className="muted">{register ? 'Create an account to start discovering.' : 'Sign in and let’s find something lovely.'}</p>
+          <form onSubmit={submit} className="form-stack">
+            {register && <>
+              <label>Your name
+                <input name="first_name" autoComplete="given-name" placeholder="First name" aria-invalid={Boolean(fieldErrors.first_name)} aria-describedby={fieldErrors.first_name ? 'register-first_name-error' : undefined} onChange={() => clearFieldError('first_name')} />
+                {fieldErrors.first_name && <small id="register-first_name-error" className="field-error" role="alert">{fieldErrors.first_name}</small>}
+              </label>
+              <label>Email
+                <input name="email" type="email" required autoComplete="email" placeholder="you@example.com" aria-invalid={Boolean(fieldErrors.email)} aria-describedby={fieldErrors.email ? 'register-email-error' : undefined} onChange={() => clearFieldError('email')} />
+                {fieldErrors.email && <small id="register-email-error" className="field-error" role="alert">{fieldErrors.email}</small>}
+              </label>
+              <label>City
+                <input name="city" placeholder="Where are you ordering?" aria-invalid={Boolean(fieldErrors.city)} aria-describedby={fieldErrors.city ? 'register-city-error' : undefined} onChange={() => clearFieldError('city')} />
+                {fieldErrors.city && <small id="register-city-error" className="field-error" role="alert">{fieldErrors.city}</small>}
+              </label>
+            </>}
+            <label>Username
+              <input name="username" required autoComplete="username" placeholder="Your username" aria-invalid={Boolean(fieldErrors.username)} aria-describedby={fieldErrors.username ? 'register-username-error' : undefined} onChange={() => clearFieldError('username')} />
+              {fieldErrors.username && <small id="register-username-error" className="field-error" role="alert">{fieldErrors.username}</small>}
+            </label>
+            <div className="auth-field">
+              <label htmlFor="auth-password">Password</label>
+              <span className="password-input-wrap">
+                <input id="auth-password" className="password-input" name="password" type={showPassword ? 'text' : 'password'} required minLength={8} autoComplete={register ? 'new-password' : 'current-password'} placeholder="At least 8 characters" aria-invalid={Boolean(fieldErrors.password)} aria-describedby={fieldErrors.password ? 'register-password-error' : undefined} onChange={() => clearFieldError('password')} />
+                <button className="password-toggle" type="button" aria-label={showPassword ? 'Hide password' : 'Show password'} aria-pressed={showPassword} onClick={() => setShowPassword(visible => !visible)}>
+                  {showPassword ? <EyeOff size={19} aria-hidden="true" /> : <Eye size={19} aria-hidden="true" />}
+                </button>
+              </span>
+              {fieldErrors.password && <small id="register-password-error" className="field-error" role="alert">{fieldErrors.password}</small>}
+            </div>
+            {register && <label>Dietary preference
+              <select name="diet" defaultValue="veg" aria-invalid={Boolean(fieldErrors.diet)} aria-describedby={fieldErrors.diet ? 'register-diet-error' : undefined} onChange={() => clearFieldError('diet')}>
+                <option value="veg">Vegetarian</option><option value="jain">Jain</option><option value="eggetarian">Eggetarian</option><option value="nonveg">Non-vegetarian</option>
+              </select>
+              {fieldErrors.diet && <small id="register-diet-error" className="field-error" role="alert">{fieldErrors.diet}</small>}
+            </label>}
+            {error && <p className="form-error" role="alert">{error}</p>}
+            <button className="primary-btn wide" disabled={busy}>{busy ? 'One moment…' : register ? 'Create account' : 'Sign in'}<ArrowRight size={17} /></button>
+          </form>
+          <p className="auth-switch">{register ? 'Already have an account?' : 'New to Twiggy?'} <Link to={register ? '/login' : '/register'}>{register ? 'Sign in' : 'Create an account'}</Link></p>
+          <span className="secure-note"><CheckCircle2 size={14} /> Your details stay private and secure</span>
+        </div>
+      </div>
+    </main>
+  )
 }
 
 function Workspace({ onLogout, mobileMenu, setMobileMenu }: { onLogout: () => void; mobileMenu: boolean; setMobileMenu: (v: boolean) => void }) {

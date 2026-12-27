@@ -6,6 +6,9 @@ Streamable HTTP server. Django owns user data, cart and order rules, and
 confirmation. The model-facing agent can request tools, while consequential
 actions remain subject to application-side approval and authorization.
 
+**Production application:** [https://twiggy-ai-agent.duckdns.org](https://twiggy-ai-agent.duckdns.org)<br>
+**Public MCP endpoint:** [https://twiggy-ai-agent.duckdns.org/mcp](https://twiggy-ai-agent.duckdns.org/mcp)
+
 ## Features
 
 - Restaurant and menu discovery with cuisine and dietary filters.
@@ -41,7 +44,7 @@ py -3.11 -m venv .venv
 .\.venv\Scripts\Activate.ps1
 python -m pip install -r requirements.txt
 python manage.py migrate
-python manage.py runserver 127.0.0.1:8000
+python -m uvicorn config.asgi:application --host 127.0.0.1 --port 8000 --no-proxy-headers
 ```
 
 In another terminal, start the MCP server and frontend:
@@ -61,11 +64,10 @@ npm run dev
 The local UI is served by Vite (normally `http://localhost:5173`); Django is
 normally `http://127.0.0.1:8000`. Set only local, synthetic configuration in
 ignored environment files. `backend/.env.example` has placeholders, not usable
-credentials. The current default provider setting is Gemini with model name
-`gemini-3.5-flash-lite`; one bounded live Gemini smoke request succeeded in the
-isolated local stack. This does not establish general availability, accuracy,
-latency, token usage, or cost. Keep provider keys out of source files and
-reports.
+credentials. Production uses the configured Gemini integration, which has
+been verified against the live application. That operational check does not
+establish model accuracy, evaluation success rate, token usage, or cost. Keep
+provider keys out of source files and reports.
 
 ## Docker setup
 
@@ -78,18 +80,20 @@ the ignored `production.env`, fill it using a secret manager or local test-only
 values, and follow `deploy/production/README.md` for configuration, build,
 migration review, and startup commands.
 
-The current pre-release audit built both images and ran an isolated stack with
-a dedicated PostgreSQL TLS test volume, synthetic test data, and ports bound
-only to `127.0.0.1:18080` and `127.0.0.1:18443`. Nginx syntax and health checks
-passed. G1 progress and G3 status updates were observed through Nginx, and the
-MCP workflow was exercised through the same proxy. No cloud service or live AI
-provider was used. See `ARCHITECTURE.md` for the verification scope and
-remaining deployment gates.
+Production is deployed on AWS EC2 with Docker Compose, Nginx, HTTPS, and RDS
+PostgreSQL. The four application containers (Django, MCP, frontend/Nginx, and
+the order simulator) are reported healthy. The production database contains
+the imported official catalogue (120 restaurants and 3,000 dishes); the source
+dataset remains private and is excluded from Git. Live placement, order
+tracking, cancellation preview, and the explicit cancellation confirmation
+modal have been tested against production. See `ARCHITECTURE.md` for the
+deployed topology and limitations. Local Docker validation is documented
+separately from these production checks.
 
 ## MCP and evaluator access
 
 The MCP endpoint is `http://127.0.0.1:8001/mcp` in local development and
-`/mcp` behind the production Nginx route. The public evaluator token contract
+`https://twiggy-ai-agent.duckdns.org/mcp` in production. The public evaluator token contract
 is `POST /api/eval/token/`. The server exposes these eight tools:
 
 1. `search_restaurants`
@@ -110,6 +114,16 @@ and an exact dedicated local evaluation database match are all present. See
 `backend/evaluations/README.md`. Never point that command at development or
 production data. External high-value MCP placement fails closed when a trusted
 separate approval channel is not available.
+
+### Dedicated evaluator browser login
+
+**Provisioning status: pending separate evaluator-account provisioning.** A
+dedicated synthetic, non-administrative browser account will be provided for
+the evaluator. Username and password will be supplied through the designated
+submission channel after provisioning; no credentials are stored in this
+repository. The MCP evaluator token is not a browser login. Until that account
+is provisioned, evaluators can register a synthetic application account using
+the live sign-up flow.
 
 ## Budget behavior
 
@@ -185,24 +199,25 @@ tokens, and live cost are N/A. Cause labels and unobservable expectations are
 reported separately; a blocked check is not a pass. The historical Phase 2
 baseline remains in its separate report and is not overwritten.
 
-The report is a preserved result artifact, not a claim that this audit reran
-the 40-case evaluator against a freshly prepared catalogue database. Real
-model accuracy and cost, live inference availability, public hosting,
-container startup, and streaming through an actual deployed proxy are not
-verified. The current official fixtures are primarily single-turn; use the
-backend/MCP integration suites for multi-step order lifecycle coverage.
+The report is a preserved result artifact, not a claim that this submission
+reran the 40-case evaluator against a freshly prepared catalogue database.
+It uses deterministic mocked inference and does not measure real-model task
+accuracy, token usage, or cost. Production Gemini integration and production
+commerce flows have been checked separately; those checks are not a live-model
+40-intent evaluation. The official fixtures are primarily single-turn; use
+the backend/MCP integration suites for multi-step order lifecycle coverage.
 
 ## Feature completion status
 
 | Area | Status | Evidence / limitation |
 | --- | --- | --- |
-| Core commerce, confirmation, ownership, diet/allergen checks | Implemented | Backend and MCP regression tests. Synthetic manual placement and eligible-order cancellation were verified; cancellation has its own success state. Saved-profile budget is per-dish guidance, not a hard checkout cap. |
-| G1 progress streaming | Implemented | Deterministic adapter and actual local Nginx/MCP route verified. No model token streaming. |
-| G2 delivered-order preference memory | Implemented | Owner-scoped, bounded, non-mutating preference tests. |
-| G3 order status notifications | Implemented | Authenticated SSE, simulator progression, reconnect IDs, local Nginx path, and synthetic My Orders updates verified. Cloud deployment remains unverified. |
+| Core commerce, confirmation, ownership, diet/allergen checks | Implemented | Backend and MCP regression coverage; live placement, tracking, cancellation preview, and cancellation confirmation modal have been tested in production. Saved-profile budget is per-dish guidance, not a hard checkout cap. |
+| G1 progress streaming | Implemented | Deterministic provider-independent progress and local Nginx/MCP path verified. No model token streaming; production-specific G1 progress verification is not claimed here. |
+| G2 delivered-order preference memory | Implemented | Owner-scoped, bounded, non-mutating preference tests. No separate production preference-memory acceptance result is claimed here. |
+| G3 order status updates | Implemented | Authenticated SSE, simulator progression, reconnect IDs, and local proxy regression coverage; live order tracking has been tested in production. |
 | Offline evaluation | Implemented | Mocked report only; 18 intents failed and 3 were unobservable in the recorded run. |
-| Live model evaluation | Unverified | One bounded Gemini smoke request succeeded; no accuracy, token-usage, or cost evaluation was performed. |
-| Local production Docker stack | Verified locally | Images, TLS PostgreSQL migrations, service health, Nginx, G1, G2, G3, and MCP were exercised with synthetic data. Cloud deployment remains unverified. |
+| Production Gemini integration | Operational | Live integration is working in the deployed application. This is not a model accuracy, token-usage, or cost evaluation. |
+| Production deployment | Deployed | AWS EC2, RDS PostgreSQL, Docker Compose, Nginx, and HTTPS; all four application containers reported healthy. |
 
 Manual SSE acceptance uses Uvicorn ASGI (`python -m uvicorn
 config.asgi:application --host 127.0.0.1 --port 8000 --no-proxy-headers`), not
@@ -210,7 +225,29 @@ Django's development server command. See
 [`MANUAL_ACCEPTANCE.md`](MANUAL_ACCEPTANCE.md) for isolated synthetic setup
 and the verified commerce, cancellation, and automatic tracking flows.
 
-## Local pre-release verification record
+## Known limitations
+
+- The catalogue has no structured nutrition facts, so calorie, protein, or
+  other nutrient targets cannot be verified. Do not treat estimates from dish
+  descriptions as measured nutrition information.
+- Allergen enforcement uses structured catalogue entries and a limited set of
+  normalized aliases. It cannot establish shared-kitchen cross-contact,
+  supplier changes, or whether restaurant-provided ingredient data is complete
+  and current. For severe allergies, confirm ingredients and cross-contact
+  directly with the restaurant.
+- Delivery times are estimates. Restaurant discovery uses the fastest
+  eligible dish preparation estimate; a multi-dish checkout estimate uses the
+  longest dish preparation time plus straight-line travel time. Kitchen
+  sequencing, traffic, and restaurant delays can make these estimates differ
+  from each other and from actual delivery. Missing coordinates produce no
+  ETA.
+- Production is live and its reported flows have been tested, but continued
+  availability through January 31, 2027 requires ongoing monitoring.
+
+## Historical local pre-release verification record
+
+The following test counts and container observations are historical local
+validation results. They are not a fresh run for this documentation update.
 
 The full backend application, MCP integration, evaluation, and dataset
 loader suite completed with **593 passed, 1 skipped, and 35 subtests passed**.
@@ -227,7 +264,7 @@ completed with **16 passed**. Frontend checks completed with **49 tests
 passed**, lint, typecheck, and production build successful. Django system checks and
 `makemigrations --check --dry-run` reported no issues or pending migrations.
 
-The isolated Docker run built the production app and web images, ran
+The isolated local Docker run built the production app and web images, ran
 PostgreSQL with TLS required by Django, applied all migrations, and reached
 healthy state for Django, MCP, Nginx, PostgreSQL, and the simulator. Nginx
 configuration syntax and `/health/live/` and `/health/ready/` through the
@@ -239,14 +276,18 @@ production sizing benchmarks.
 
 ## AI usage log
 
-- Product runtime: the Genie agent can use the configured provider adapter and
-  call the application’s MCP tools. The checked-in example selects Gemini;
-  OpenAI remains configurable. No provider request was made for this audit,
-  and live provider behavior is unverified.
-- Offline evaluation: deterministic mocked provider responses are used. The
-  scorer is separate from the mock expectations; mock results are not
-  represented as live AI results.
-- Development assistance: Codex assisted with repository implementation and
-  review work in this session, including the G1/G2/G3 and deployment-related
-  audit/documentation tasks. All reported test evidence is from named local
-  commands; no cloud service was accessed.
+- **ChatGPT planning and debugging:** used to discuss architecture, break work
+  into implementation tasks, and diagnose reported application and deployment
+  failures. Suggestions were reviewed against the source and test evidence.
+- **Codex implementation and testing:** used to inspect and edit backend,
+  frontend, MCP, evaluation, and deployment-related code; add and run targeted
+  regression tests; and prepare documentation. Test counts above refer to
+  named local runs, not unrun checks.
+- **Human decisions and deployment:** the project owner set product and
+  security requirements, reviewed changes, supplied production verification
+  evidence, and performed/managed AWS EC2, RDS, Docker Compose, Nginx, HTTPS,
+  and production acceptance work. AI did not provision the AWS services.
+- **Gemini runtime:** Gemini is the configured live provider and its
+  production integration is working. The offline evaluation uses deterministic
+  mocked responses; the reported 19/37 task result is not Gemini accuracy.
+  Real-model accuracy, token usage, and cost have not been measured.

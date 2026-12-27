@@ -10,7 +10,7 @@ flowchart LR
   MCP[MCP Streamable HTTP server]
   DB[(Persistent PostgreSQL)]
   Worker[Order status simulator worker]
-  Provider[Configured model provider\nLive availability unverified]
+  Provider[Gemini runtime provider\nProduction integration verified]
 
   Browser -->|HTTPS REST and SSE| Edge
   Edge -->|/api, /admin, /health| API
@@ -25,11 +25,14 @@ flowchart LR
 ```
 
 In local development, Vite serves React, Django serves API routes, and the MCP
-server is a separate process. The simulator is another process. The production
-Compose topology adds Nginx and PostgreSQL is an external persistent service;
-on managed hosting each container can be deployed as an equivalent web or
-worker process without Compose. The model provider is not a database or
-commerce authority. Live provider access was not verified in this audit.
+server and simulator run as separate processes. Production is deployed on AWS
+EC2 with Docker Compose: Nginx serves the frontend and terminates HTTPS, Django
+runs as ASGI, MCP serves Streamable HTTP, and the order simulator runs as a
+separate worker. Persistent data is stored in RDS PostgreSQL. The model
+provider is not a database or commerce authority.
+
+Production URLs: [Twiggy Genie](https://twiggy-ai-agent.duckdns.org) and
+[MCP Streamable HTTP](https://twiggy-ai-agent.duckdns.org/mcp).
 
 ## Data model and relationships
 
@@ -206,34 +209,49 @@ migrations on web startup; operators review and apply them as a release step.
 The simulator has a separate restart policy and health check. Named static
 files are shared read-only with Nginx.
 
-The local Docker audit built both images, applied migrations to a dedicated
-test-only TLS PostgreSQL volume, and started all five services. Nginx syntax
-and health checks passed. G1 progress and G3 status progression were observed
-through the localhost Nginx proxy using synthetic data; the G1 provider adapter
-was deterministic and no provider request was made. The complete eight-tool
-MCP workflow was exercised through that proxy with synthetic credentials.
-This is local-container evidence only; no public deployment or cloud
-infrastructure was used.
+The deployed application runs on AWS EC2 with RDS PostgreSQL, Docker Compose,
+Nginx, and HTTPS. Production verification reports all four application
+containers healthy and the Gemini integration working. The official catalogue
+was imported into the production database with 120 restaurants and 3,000
+dishes; its source files remain private and are excluded from Git. The public
+application and MCP URLs are listed above.
 
 Manual SSE acceptance starts Django through Uvicorn ASGI rather than the
-development server command. The synthetic commerce flow was manually verified
-through preview, explicit confirmation, placement, and eligible-order
-cancellation. Cancellation reports its own UI outcome. The simulator and
-authenticated SSE were also verified to update synthetic orders automatically,
-without duplicate notifications after reconnect; cancelled orders do not
-advance. These checks do not establish public deployment or live-model status.
+development server command. Synthetic local commerce checks covered preview,
+explicit confirmation, placement, eligible-order cancellation, simulator
+progression, and authenticated SSE updates. Separately, production placement,
+order tracking, cancellation preview, and the explicit cancellation
+confirmation modal have been tested. The production information in this
+section is operator-verified; it is not a claim that the offline intent suite
+or a live-model accuracy evaluation passed.
 
 Known limits and release gates:
 
 - The recorded offline evaluation is mocked and had 19 passes, 18 failures,
   and 3 blocked/unobservable intents out of 40. Live model accuracy, token
   usage, latency, cost, and availability are unverified.
+- Nutrition-specific constraints such as calorie or protein targets cannot be
+  validated: the catalogue has no structured nutrition facts. Do not treat
+  dish descriptions or model-generated estimates as verified nutrition data.
+- Allergen checks use structured catalogue values, a known-data flag, and a
+  limited set of normalized aliases. They cannot verify shared-kitchen
+  cross-contact, supplier changes, or inaccurate/incomplete restaurant data.
+  Users with severe allergies should confirm ingredients and cross-contact
+  directly with the restaurant.
+- Delivery estimates are approximate. Restaurant discovery uses available
+  dish preparation estimates, while a multi-dish order preview uses the
+  longest dish preparation time plus straight-line travel time. Real kitchen
+  sequencing, traffic, and restaurant delays are not modeled, so estimates can
+  differ between discovery, checkout, and actual delivery. Missing coordinates
+  result in no ETA; the application does not invent one.
 - The Compose production topology requires a deployment-provided PostgreSQL
   endpoint and TLS files. Base image digests, resource limits, backup/restore,
   monitoring, and secret-manager integration still need deployment-specific
   review.
-- A public deployment, managed-host routing, real provider credentials, and
-  real-model tool behavior were not tested. External high-value MCP ordering
+- Production is deployed and the operator reports successful Gemini
+  integration and the placement/tracking/cancellation flows described above.
+  These checks do not establish model accuracy, general availability, or
+  end-to-end success across all 40 intents. External high-value MCP ordering
   remains unavailable without a trusted separate-approval channel.
 - The competition brief defines a saved profile budget and price filters, but
   does not require a hard checkout cap from the saved budget. The saved value
@@ -246,4 +264,6 @@ Known limits and release gates:
   host must support long-lived SSE connections and disable proxy buffering for
   `/api/conversations/{id}/messages/stream/` and `/api/orders/events/`.
 - The local Docker verification used temporary self-signed TLS and synthetic
-  users/orders. It did not use or import the private official catalogue.
+  users/orders; it is separate from production. The official dataset is not
+  included in this repository. Dedicated evaluator browser login details are
+  provisioned separately and are not stored here.
