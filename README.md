@@ -115,15 +115,20 @@ and an exact dedicated local evaluation database match are all present. See
 production data. External high-value MCP placement fails closed when a trusted
 separate approval channel is not available.
 
-### Dedicated evaluator browser login
+### Test logins
 
-**Provisioning status: pending separate evaluator-account provisioning.** A
-dedicated synthetic, non-administrative browser account will be provided for
-the evaluator. Username and password will be supplied through the designated
-submission channel after provisioning; no credentials are stored in this
-repository. The MCP evaluator token is not a browser login. Until that account
-is provisioned, evaluators can register a synthetic application account using
-the live sign-up flow.
+Use this dedicated, verified, non-administrative demo account for browser
+acceptance testing. These credentials are intended only for the demo and are
+not production credentials.
+
+- **Live application:** https://twiggy-ai-agent.duckdns.org
+- **Email:** khushi1234@gmail.com
+- **Username:** Khushi123
+- **Demo-only password:** Happy@123
+
+To sign in, open the live application, choose **Sign in**, enter the username
+and demo-only password, then submit the form. The MCP evaluator token is
+separate and cannot be used as a browser login.
 
 ## Budget behavior
 
