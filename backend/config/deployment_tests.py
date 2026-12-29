@@ -72,6 +72,7 @@ def test_production_enables_secure_settings_and_verified_proxy_allowlist() -> No
 
     assert runtime["debug"] is False
     assert runtime["database"]["default"]["ENGINE"] == "django.db.backends.postgresql"
+    assert runtime["database"]["default"]["CONN_MAX_AGE"] == 0
     assert runtime["allowed_hosts"] == ["genie.example.test", "django", "127.0.0.1"]
     assert runtime["csrf_trusted_origins"] == ["https://genie.example.test"]
     assert runtime["trust_proxy_ssl_header"] is True
@@ -79,6 +80,18 @@ def test_production_enables_secure_settings_and_verified_proxy_allowlist() -> No
     assert runtime["secure_ssl_redirect"] is True
     assert runtime["secure_hsts_seconds"] > 0
     assert runtime["local_evaluation_credentials_enabled"] is False
+
+
+def test_production_rejects_persistent_database_connection_override() -> None:
+    env = production_env()
+    env["DB_CONN_MAX_AGE"] = "60"
+
+    with pytest.raises(ImproperlyConfigured, match="DB_CONN_MAX_AGE=0"):
+        build_runtime_settings(env, base_dir=Path("/srv/twiggy/backend"))
+
+    env["DB_CONN_MAX_AGE"] = "0"
+    runtime = build_runtime_settings(env, base_dir=Path("/srv/twiggy/backend"))
+    assert runtime["database"]["default"]["CONN_MAX_AGE"] == 0
 
 
 def test_proxy_forwarded_proto_is_removed_for_untrusted_or_malformed_sources() -> None:
@@ -192,8 +205,54 @@ def test_health_endpoints_are_generic_and_readiness_checks_database_and_migratio
     assert ready.status_code == 200
     assert ready.json() == {"status": "ready"}
 
-    with patch("config.health.connection.cursor", side_effect=DatabaseError("private detail")):
+    with (
+        patch("config.health.connection.cursor", side_effect=DatabaseError("private detail")),
+        patch("config.health.logger.warning") as warning,
+    ):
         unavailable = client.get("/health/ready/")
     assert unavailable.status_code == 503
     assert unavailable.json() == {"status": "not_ready"}
     assert b"private detail" not in unavailable.content
+    warning.assert_called_once_with(
+        "readiness failed category=database error_type=%s", "DatabaseError"
+    )
+    assert "private detail" not in str(warning.call_args)
+
+
+@pytest.mark.django_db
+def test_readiness_logs_sanitized_migration_failure() -> None:
+    with (
+        patch("config.health.MigrationExecutor") as executor_class,
+        patch("config.health.logger.warning") as warning,
+    ):
+        executor = executor_class.return_value
+        executor.loader.graph.leaf_nodes.return_value = []
+        executor.migration_plan.side_effect = DatabaseError("private migration detail")
+
+        response = Client().get("/health/ready/")
+
+    assert response.status_code == 503
+    assert response.json() == {"status": "not_ready"}
+    warning.assert_called_once_with(
+        "readiness failed category=migrations error_type=%s", "DatabaseError"
+    )
+    assert "private migration detail" not in str(warning.call_args)
+
+
+@pytest.mark.django_db
+def test_readiness_logs_only_pending_migration_count() -> None:
+    with (
+        patch("config.health.MigrationExecutor") as executor_class,
+        patch("config.health.logger.warning") as warning,
+    ):
+        executor = executor_class.return_value
+        executor.loader.graph.leaf_nodes.return_value = []
+        executor.migration_plan.return_value = [("private_app", "private_migration")]
+
+        response = Client().get("/health/ready/")
+
+    assert response.status_code == 503
+    assert response.json() == {"status": "not_ready"}
+    warning.assert_called_once_with("readiness failed category=pending_migrations count=%d", 1)
+    assert "private_app" not in str(warning.call_args)
+    assert "private_migration" not in str(warning.call_args)

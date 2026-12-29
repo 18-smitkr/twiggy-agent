@@ -12,6 +12,7 @@ from django.test import AsyncClient
 from asgiref.sync import sync_to_async
 from django.core.exceptions import ValidationError
 from django.contrib.auth import get_user_model
+from django.db import connections
 from django.test import override_settings
 from django.utils import timezone
 from rest_framework.test import APIClient
@@ -853,6 +854,8 @@ def test_streaming_provider_failure_returns_sanitized_error_and_keeps_user_messa
     conversation = Conversation.objects.create(user=user, title="Streaming chat")
     client, _token = authenticated_client(user)
     with patch(
+        "conversations.views.connections.close_all", wraps=connections.close_all
+    ) as close_all, patch(
         "conversations.views.run_agent",
         new=AsyncMock(side_effect=GenieAgentError("Never expose provider details", stage="provider_request")),
     ):
@@ -868,6 +871,7 @@ def test_streaming_provider_failure_returns_sanitized_error_and_keeps_user_messa
     assert "Never expose provider details" not in stream
     assert "event: complete" not in stream
     assert conversation.messages.filter(role=Message.Role.USER, content="Find a meal").exists()
+    close_all.assert_called_once_with()
 
 
 @pytest.mark.django_db(transaction=True)
@@ -1117,6 +1121,8 @@ async def test_streaming_response_uses_async_iterator_under_asgi():
     client = AsyncClient()
 
     with patch(
+        "conversations.views.connections.close_all", wraps=connections.close_all
+    ) as close_all, patch(
         "conversations.views.run_agent",
         new=AsyncMock(
             return_value=AgentOutcome(response="Synthetic ASGI response", blocked_action=None)
@@ -1135,6 +1141,7 @@ async def test_streaming_response_uses_async_iterator_under_asgi():
     stream = b"".join(chunks).decode("utf-8")
     assert "event: complete" in stream
     assert "Synthetic ASGI response" in stream
+    close_all.assert_called_once_with()
 
 
 @pytest.mark.django_db

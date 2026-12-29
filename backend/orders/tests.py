@@ -7,6 +7,7 @@ import pytest
 from django.contrib.auth import get_user_model
 from django.conf import settings
 from django.core.management import call_command
+from django.db import connections
 from django.test import override_settings
 from django.utils import timezone
 from rest_framework.test import APIClient
@@ -614,7 +615,26 @@ def test_status_simulator_advances_every_lifecycle_transition() -> None:
 
 @pytest.mark.django_db
 def test_status_simulator_management_command_supports_one_pass() -> None:
-    call_command("simulate_order_status", once=True)
+    with patch(
+        "orders.management.commands.simulate_order_status.connections.close_all"
+    ) as close_all:
+        call_command("simulate_order_status", once=True)
+    close_all.assert_called_once_with()
+
+
+def test_status_simulator_closes_connections_after_iteration_failure() -> None:
+    with (
+        patch(
+            "orders.management.commands.simulate_order_status.advance_due_orders",
+            side_effect=RuntimeError("synthetic simulator failure"),
+        ),
+        patch(
+            "orders.management.commands.simulate_order_status.connections.close_all"
+        ) as close_all,
+        pytest.raises(RuntimeError, match="synthetic simulator failure"),
+    ):
+        call_command("simulate_order_status", once=True)
+    close_all.assert_called_once_with()
 
 
 @pytest.mark.django_db
@@ -629,7 +649,10 @@ def test_status_simulator_worker_command_advances_synthetic_order() -> None:
         status_updated_at=timezone.now() - timedelta(days=1),
     )
 
-    call_command("simulate_order_status", once=True)
+    with patch(
+        "orders.management.commands.simulate_order_status.connections.close_all"
+    ):
+        call_command("simulate_order_status", once=True)
 
     order.refresh_from_db()
     assert order.status == Order.Status.ACCEPTED
@@ -755,6 +778,41 @@ async def test_order_status_stream_emits_snapshot_then_only_changed_status() -> 
     assert b'"status":"PLACED"' in first
     assert b'"snapshot":false' in second
     assert b'"status":"ACCEPTED"' in second
+
+
+@pytest.mark.asyncio
+async def test_order_status_stream_closes_connections_after_successful_read() -> None:
+    snapshot = [
+        {
+            "order_id": 7,
+            "status": "PLACED",
+            "status_updated_at": "v1",
+            "conversation_id": None,
+        }
+    ]
+    with patch(
+        "orders.status_stream.connections.close_all", wraps=connections.close_all
+    ) as close_all:
+        stream = stream_order_status_events(17, read_snapshot=lambda _user_id: snapshot)
+        await anext(stream)
+        await stream.aclose()
+
+    close_all.assert_called_once_with()
+
+
+@pytest.mark.asyncio
+async def test_order_status_stream_closes_connections_when_read_fails() -> None:
+    def fail_read(_user_id):
+        raise RuntimeError("synthetic snapshot failure")
+
+    with patch(
+        "orders.status_stream.connections.close_all", wraps=connections.close_all
+    ) as close_all:
+        stream = stream_order_status_events(17, read_snapshot=fail_read)
+        with pytest.raises(RuntimeError, match="synthetic snapshot failure"):
+            await anext(stream)
+
+    close_all.assert_called_once_with()
 
 
 @pytest.mark.django_db

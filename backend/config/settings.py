@@ -32,6 +32,11 @@ LOGGING = {
             "level": "WARNING",
             "propagate": False,
         },
+        "twiggy.health": {
+            "handlers": ["genie_console"],
+            "level": "WARNING",
+            "propagate": False,
+        },
     },
 }
 

@@ -35,6 +35,14 @@ def _production_database(env: Mapping[str, str]) -> dict:
     if sslmode not in {"require", "verify-ca", "verify-full"}:
         raise ImproperlyConfigured("Production PostgreSQL requires a verified TLS DB_SSLMODE.")
 
+    raw_conn_max_age = env.get("DB_CONN_MAX_AGE", "0").strip()
+    try:
+        conn_max_age = int(raw_conn_max_age)
+    except ValueError:
+        raise ImproperlyConfigured("Production ASGI requires DB_CONN_MAX_AGE=0.") from None
+    if conn_max_age != 0:
+        raise ImproperlyConfigured("Production ASGI requires DB_CONN_MAX_AGE=0.")
+
     return {
         "ENGINE": "django.db.backends.postgresql",
         "NAME": _required(env, "DB_NAME"),
@@ -42,7 +50,7 @@ def _production_database(env: Mapping[str, str]) -> dict:
         "PASSWORD": _required(env, "DB_PASSWORD"),
         "HOST": _required(env, "DB_HOST"),
         "PORT": _required(env, "DB_PORT"),
-        "CONN_MAX_AGE": int(env.get("DB_CONN_MAX_AGE", "60")),
+        "CONN_MAX_AGE": 0,
         "OPTIONS": {"sslmode": sslmode},
     }
 

@@ -2,6 +2,7 @@ import time
 
 from django.conf import settings
 from django.core.management.base import BaseCommand, CommandError
+from django.db import connections
 
 from orders.services import advance_due_orders
 
@@ -26,7 +27,10 @@ class Command(BaseCommand):
         if interval <= 0:
             raise CommandError("--interval must be greater than zero.")
         while True:
-            changed = advance_due_orders()
+            try:
+                changed = advance_due_orders()
+            finally:
+                connections.close_all()
             self.stdout.write(f"Advanced {changed} order(s).")
             if once:
                 return

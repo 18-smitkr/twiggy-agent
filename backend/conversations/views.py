@@ -8,7 +8,7 @@ from datetime import datetime, timezone as datetime_timezone
 
 from asgiref.sync import async_to_sync
 from django.conf import settings
-from django.db import close_old_connections, transaction
+from django.db import close_old_connections, connections, transaction
 from django.http import StreamingHttpResponse
 from django.shortcuts import get_object_or_404
 from django.utils import timezone
@@ -1505,8 +1505,10 @@ class ConversationMessageStreamView(ConversationMessagesView):
                     )
                 )
             finally:
-                close_old_connections()
-                events.put(("end", None))
+                try:
+                    connections.close_all()
+                finally:
+                    events.put(("end", None))
 
         worker = threading.Thread(target=produce, daemon=True)
         worker.start()

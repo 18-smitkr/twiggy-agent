@@ -9,6 +9,7 @@ from collections.abc import AsyncIterator, Callable, Iterable
 from typing import Any
 
 from asgiref.sync import sync_to_async
+from django.db import connections
 from django.utils import timezone
 
 from orders.models import Order
@@ -93,7 +94,7 @@ async def stream_order_status_events(
         try:
             return read_snapshot(owner_id)
         finally:
-            close_old_connections()
+            connections.close_all()
 
     read_snapshot_async = sync_to_async(
         read_snapshot_with_connection_cleanup,
